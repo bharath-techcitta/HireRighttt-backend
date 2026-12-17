@@ -142,12 +142,12 @@ describe('what is prefetched', () => {
     expect(nextPrefetchText(questions, 3, 'Priya')).toBeNull()
     // The introduction uses the session interviewer's name (default persona until a session has started).
     // The first question opens with the session's greeting (varies per interview; no seed -> the first greeting).
-    expect(questionSpokenText(questions[0], 0, 'Priya')).toBe(`${openingGreeting('Priya', 'Ananya')} ${questions[0].text}`)
-    const a = questionSpokenText(questions[0], 0, 'Priya', 'Ananya', { seed: 'session-a' })
-    expect(a).toBe(questionSpokenText(questions[0], 0, 'Priya', 'Ananya', { seed: 'session-a' })) // stable: prefetch matches
-    const greetings = new Set(['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8'].map((seed) => openingGreeting('Priya', 'Ananya', seed)))
+    expect(questionSpokenText(questions[0], 0, 'Priya')).toBe(`${openingGreeting('Priya', 'Ava')} ${questions[0].text}`)
+    const a = questionSpokenText(questions[0], 0, 'Priya', 'Ava', { seed: 'session-a' })
+    expect(a).toBe(questionSpokenText(questions[0], 0, 'Priya', 'Ava', { seed: 'session-a' })) // stable: prefetch matches
+    const greetings = new Set(['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8'].map((seed) => openingGreeting('Priya', 'Ava', seed)))
     expect(greetings.size).toBeGreaterThan(1)
-    expect(questionSpokenText(questions[0], 0, 'Priya', 'Arjun')).toBe(`${openingGreeting('Priya', 'Arjun')} ${questions[0].text}`)
+    expect(questionSpokenText(questions[0], 0, 'Priya', 'Ava')).toBe(`${openingGreeting('Priya', 'Ava')} ${questions[0].text}`)
   })
 })
 
@@ -370,21 +370,26 @@ describe('neural voice: prefetch cache and fallback timing', () => {
     expect(await decided).toBe('neural')
   })
 
-  it('on the device voice, a background probe brings the neural voice back once it works again', async () => {
+  it('locks the session to a single voice without mid-interview switching', async () => {
     stubTts('fail')
     const n = await neural()
     const decided = n.chooseNeuralVoicePath(ACK_LINES)
     await vi.advanceTimersByTimeAsync(1_000)
     expect(await decided).toBe('device')
     stubTts('audio')
-    n.prefetchNeuralSpeech('Question two?') // too soon: no probe yet
-    await vi.advanceTimersByTimeAsync(10)
+    const callsBefore = fetchCalls.length
+    n.prefetchNeuralSpeech('Question two?')
+    await vi.advanceTimersByTimeAsync(n.NEURAL_PROBE_INTERVAL_MS + 100)
+    // Stays locked to device voice for the whole session so the interviewer never switches voices mid-interview.
     expect(n.neuralVoicePath()).toBe('device')
-    await vi.advanceTimersByTimeAsync(n.NEURAL_PROBE_INTERVAL_MS)
-    n.prefetchNeuralSpeech('Question three?')
-    await vi.advanceTimersByTimeAsync(10)
-    expect(n.neuralVoicePath()).toBe('neural')
-    expect(n.isNeuralVoiceEnabled()).toBe(true)
+    expect(n.isNeuralVoiceEnabled()).toBe(false)
+    expect(fetchCalls.length).toBe(callsBefore)
+  })
+
+  it('gives confirmed neural sessions a generous timeout budget for Render latency', async () => {
+    const n = await neural()
+    expect(n.ACTIVE_NEURAL_FIRST_AUDIO_TIMEOUT_MS).toBeGreaterThanOrEqual(8_000)
+    expect(n.STREAM_STALL_TIMEOUT_MS).toBeGreaterThanOrEqual(7_000)
   })
 
   it('the lobby keeps the acknowledgements in memory when the neural voice works', async () => {

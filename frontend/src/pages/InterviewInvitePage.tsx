@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { brandedInviteTitle } from '../lib/brandText'
+import { chooseGeminiSttPath } from '../lib/geminiStt'
 import { moonshineStt } from '../lib/moonshineStt'
 import { PageLoader } from '../components/SignalLoader'
 import { Link, useNavigate, useParams } from 'react-router-dom'
@@ -17,6 +18,7 @@ import {
   persistScheduledInvite,
 } from '../lib/interviewInviteGate'
 import { beginImmediateInterviewTest, isImmediateInterviewTestEnabled } from '../lib/interviewTestMode'
+import { hasValidResumeForInterview } from '../lib/interviewReadiness'
 import styles from './InterviewInvitePage.module.css'
 import { writeTargetJob, clearTargetJob } from '../lib/targetJob'
 
@@ -77,9 +79,16 @@ export function InterviewInvitePage() {
   const wrongAccount = Boolean(signedInEmail) && Boolean(invitedEmail) && !isInvitee
   const needsSignIn = Boolean(invite) && !signedInEmail
 
-  // The invited candidate is about to start the interview: warm the speech-to-text model.
+  // The invited candidate is about to start the interview: probe Gemini STT first and only preload local WASM if needed.
   useEffect(() => {
-    if (isInvitee) moonshineStt.preloadWhenIdle(1500)
+    if (!isInvitee) return
+    let active = true
+    void chooseGeminiSttPath().then((path) => {
+      if (active && path !== 'gemini') moonshineStt.preloadWhenIdle(1500)
+    })
+    return () => {
+      active = false
+    }
   }, [isInvitee])
 
   // Remember the link so sign-in / sign-up brings the candidate straight back here.
@@ -286,7 +295,10 @@ export function InterviewInvitePage() {
   const isOpenLink = invite ? new Date(invite.scheduledEnd).getTime() - new Date(invite.scheduledStart).getTime() > 24 * 3600 * 1000 : false
   const end = invite ? new Date(invite.scheduledEnd) : null
   const hasEmployerContext = invite?.contextSource === 'employer' || Boolean(invite?.applicationId)
-  const resumeReady = Boolean(invite?.resumeReady || (invite?.resumeText && invite.resumeText.trim().length > 20))
+  const resumeReady = Boolean(
+    hasValidResumeForInterview(null, invite?.resumeText) ||
+      (invite?.resumeReady && (!invite?.resumeText || hasValidResumeForInterview(null, invite.resumeText))),
+  )
   const jdReady = Boolean(invite?.jobDescription && invite.jobDescription.trim().length > 20)
 
   const istTime: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' }

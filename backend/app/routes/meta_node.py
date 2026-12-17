@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from app.db.finders import find_user, find_users_by_ids, jobs_for_org, members_of_org
 import os
 
 from fastapi import APIRouter, HTTPException, Request
 
+from app.db.finders import find_user, find_users_by_ids, jobs_for_org, members_of_org
 from app.server import runtime
-from app.services.interview_invites import INVITE_JOIN_WINDOW_MINUTES
 from app.services.interview_api import llm_configured
+from app.services.interview_invites import INVITE_JOIN_WINDOW_MINUTES
 from app.services.mail_service import smtp_configured
 
 router = APIRouter()
@@ -16,9 +16,8 @@ router = APIRouter()
 @router.get("/llm-status")
 async def llm_status(request: Request) -> dict:
     from app.node_config import is_prod_like
-    from app.services.gemini_client import status_snapshot, verify_keys
-
     from app.routes.health_node import health_detail_allowed
+    from app.services.gemini_client import status_snapshot, verify_keys
 
     detail: dict = {}
     if health_detail_allowed(request):  # V-20: key / failover state only for operators in production
@@ -40,12 +39,12 @@ async def _llm_status_core() -> dict:
     return {
         "active": True,
         "configured": True,
-        "provider": "HireRight AI",
+        "provider": "FynTalent AI",
         "model": "hireright-ai",
         "message": "AI interview is ready.",
         "models": {
-            "fast": os.environ.get("FAST_MODEL") or os.environ.get("PRIMARY_MODEL") or "gemini-3.1-flash-lite",
-            "quality": os.environ.get("QUALITY_MODEL") or os.environ.get("PRIMARY_MODEL") or "gemini-3.1-flash-lite",
+            "fast": os.environ.get("FAST_MODEL") or os.environ.get("PRIMARY_MODEL") or "gemini-3.5-flash-lite",
+            "quality": os.environ.get("QUALITY_MODEL") or os.environ.get("PRIMARY_MODEL") or "gemini-3.5-flash-lite",
         },
     }
 

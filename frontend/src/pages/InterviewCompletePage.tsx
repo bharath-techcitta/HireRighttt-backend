@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { BrandLogo } from '../components/BrandLogo'
 import { CelebrationMark } from '../components/InterviewCompletionPanel'
@@ -13,7 +13,11 @@ import {
   type InterviewFinishStatus,
 } from '../lib/interviewFinishJob'
 import { formatPhoneForDisplay } from '../lib/phone'
-import { getInterviewResult, getProfile, getUser } from '../lib/store'
+import { pullInterviewFromApi } from '../lib/apiSync'
+import { uploadInterviewRecordingToS3 } from '../lib/interviewRecordingUpload'
+import { flushPendingRecordings } from '../lib/recordingUploadQueue'
+import { buildInterviewCompleteQaRows, type QaCategoryTone } from '../lib/interviewCompleteQa'
+import { getInterviewResult, getProfile, getUser, type InterviewResult } from '../lib/store'
 import { interviewCompleteHeadline, interviewEndedEarly, interviewEndedEarlyReason } from '../lib/interviewCompleteCopy'
 import styles from './InterviewCompletePage.module.css'
 
@@ -23,54 +27,23 @@ function formatDate(value: string | undefined): string {
   return safe.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
 }
 
-type Tone = 'success' | 'warning' | 'neutral'
-
 /** Candidate score bands (same thresholds and labels as the career report). Low bands stay neutral, never red. */
-function scoreBand(score: number): { label: string; tone: Tone; note: string } {
-  if (score >= 75) return { label: 'Strong', tone: 'success', note: 'Excellent work — clear, confident answers.' }
-  if (score >= 50) return { label: 'Moderate', tone: 'warning', note: 'A solid result, with clear room to grow.' }
-  if (score >= 25) {
-    return { label: 'Developing', tone: 'neutral', note: 'A good start — your report shows exactly what to work on.' }
-  }
-  return { label: 'Needs work', tone: 'neutral', note: 'Every interview is practice — your report maps out the next steps.' }
+function scoreBand(score: number): { label: string; tone: 'success' | 'warning' | 'neutral' } {
+  if (score >= 75) return { label: 'Strong', tone: 'success' }
+  if (score >= 50) return { label: 'Moderate', tone: 'warning' }
+  if (score >= 25) return { label: 'Developing', tone: 'neutral' }
+  return { label: 'Needs work', tone: 'neutral' }
 }
 
-const RING_RADIUS = 52
-const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
-
-/** The overall score as a ring; an animated arc while scoring. */
-function ScoreRing({ score, tone, scoring }: { score: number | null; tone: Tone; scoring: boolean }) {
-  const fraction = score != null ? Math.max(0, Math.min(100, score)) / 100 : 0
-  return (
-    <div className={styles.ring} data-tone={tone} data-scoring={scoring || undefined}>
-      <svg viewBox="0 0 120 120" aria-hidden="true">
-        <circle className={styles.ringTrack} cx="60" cy="60" r={RING_RADIUS} />
-        <circle
-          className={styles.ringValue}
-          cx="60"
-          cy="60"
-          r={RING_RADIUS}
-          strokeDasharray={RING_CIRCUMFERENCE}
-          strokeDashoffset={scoring ? RING_CIRCUMFERENCE * 0.72 : RING_CIRCUMFERENCE * (1 - fraction)}
-        />
-      </svg>
-      <div className={styles.ringCenter}>
-        <span className={styles.ringScore}>{score != null && !scoring ? score : '—'}</span>
-        <span className={styles.ringMax}>out of 100</span>
-      </div>
-    </div>
-  )
+const QA_TONE_CLASS: Record<QaCategoryTone, string> = {
+  technical: styles.qaBadgeTech,
+  problem: styles.qaBadgeProblem,
+  experience: styles.qaBadgeExperience,
+  communication: styles.qaBadgeComm,
+  neutral: '',
 }
 
-function Icon({ path }: { path: ReactNode }) {
-  return (
-    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      {path}
-    </svg>
-  )
-}
-
-/** Shown right after an AI interview ends: a personal congratulations, the score, what happens next, and next actions. */
+/** Shown right after an AI interview ends: a personal confirmation, Q&A transcript summary, and next steps. */
 export function InterviewCompletePage() {
   const navigate = useNavigate()
   const user = getUser()
@@ -83,32 +56,69 @@ export function InterviewCompletePage() {
   const scoring = jobStatus === 'pending'
   const scoringFailed = jobStatus === 'failed'
   // While a job is in flight, whatever is stored belongs to an earlier interview — never show it.
-  const result = useMemo(() => (scoring || scoringFailed ? null : getInterviewResult()), [scoring, scoringFailed])
-  const [opening, setOpening] = useState<'' | 'dashboard' | 'report'>('')
+  const [hydratedResult, setHydratedResult] = useState<InterviewResult | null>(() =>
+    scoring || scoringFailed ? null : getInterviewResult(),
+  )
+  const [hydrating, setHydrating] = useState<boolean>(() => !job && !getInterviewResult())
+  const result = useMemo(
+    () => (scoring || scoringFailed ? null : hydratedResult ?? getInterviewResult()),
+    [scoring, scoringFailed, hydratedResult],
+  )
+  const [opening, setOpening] = useState(false)
   // Filled after mount so screen readers announce the confirmation from the live region.
   const [announced, setAnnounced] = useState(false)
 
-  // Finishing the interview is the last onboarding step. Make sure it is recorded before leaving this page,
+  const qaRows = useMemo(() => buildInterviewCompleteQaRows(result, job?.meta.qa), [result, job])
+
+  useEffect(() => {
+    if (result || scoring || scoringFailed) {
+      setHydrating(false)
+      return
+    }
+    let cancelled = false
+    setHydrating(true)
+    void pullInterviewFromApi()
+      .then((fetched) => {
+        if (!cancelled && fetched) setHydratedResult(fetched)
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setHydrating(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [result, scoring, scoringFailed])
+
+  // Finishing the interview is the last onboarding step. Make sure it is recorded before opening the dashboard,
   // otherwise a refreshed page (or a failed save) bounces the candidate back to the profile wizard.
-  async function leaveTo(target: 'dashboard' | 'report') {
+  async function openDashboard() {
     if (opening) return
-    setOpening(target)
+    setOpening(true)
     try {
       await markCandidateOnboardingCompleteAfterInterview()
     } catch {
       // the local profile is still marked complete
     }
-    if (target === 'report') {
-      sessionStorage.removeItem('hireright.returnToWizard')
-      sessionStorage.removeItem('hireright.wizardStep')
-      navigate('/dashboard/report', { replace: true })
-      return
-    }
     goToCandidateDashboardAfterInterview(navigate)
   }
 
   useEffect(() => {
-    document.title = 'Interview complete — HireRighttt'
+    document.title = 'Interview complete — FynTalent'
+  }, [])
+
+  // Best-effort retry for any interview recording whose upload was interrupted before reaching this page.
+  useEffect(() => {
+    void flushPendingRecordings(async (item) => {
+      const outcome = await uploadInterviewRecordingToS3({
+        sessionId: item.sessionId,
+        blob: item.blob,
+        durationMs: 0,
+      })
+      if (!outcome.ok && !outcome.skipped) {
+        throw new Error(outcome.error || 'Recording upload failed')
+      }
+    }).catch(() => undefined)
   }, [])
 
   useEffect(() => {
@@ -127,13 +137,31 @@ export function InterviewCompletePage() {
     return () => window.clearTimeout(id)
   }, [])
 
+  if (hydrating && !result && !scoring && !scoringFailed) {
+    return (
+      <main className={styles.page}>
+        <div className={styles.main}>
+          <section className={styles.card} aria-live="polite">
+            <div className={styles.hero}>
+              <h1 className={styles.title}>Loading your interview summary…</h1>
+              <p className={styles.lede}>Fetching your completed interview report from the server.</p>
+            </div>
+          </section>
+        </div>
+      </main>
+    )
+  }
+
   if (!result && !scoring && !scoringFailed) return <Navigate to="/dashboard" replace />
 
   const fullName =
     (profile as { fullName?: string; name?: string } | null)?.fullName ||
     user?.name ||
     'Candidate'
-  const location = (profile as { location?: string } | null)?.location || ''
+  const location =
+    (profile as { currentLocation?: string; location?: string } | null)?.currentLocation ||
+    (profile as { location?: string } | null)?.location ||
+    ''
   const first = fullName === 'Candidate' ? '' : fullName.trim().split(/\s+/)[0] || ''
   const completedOn = formatDate(result?.date || job?.meta.startedAt)
   const interviewRole = result?.role || job?.meta.role || ''
@@ -144,135 +172,136 @@ export function InterviewCompletePage() {
   const band = score != null ? scoreBand(score) : null
   const endedEarly = interviewEndedEarly(result)
   const headline = interviewCompleteHeadline({ first, score, endedEarly })
-  const reportReady = !scoring && !scoringFailed && score != null
+  const answeredCount = qaRows.filter((r) => r.answered).length
 
-  const interviewDetails: { label: string; value: string }[] = [
-    { label: 'Role', value: interviewRole || '—' },
+  const details: { label: string; value: string }[] = [
+    { label: 'Full name', value: fullName },
+    { label: 'Interview role', value: interviewRole || '—' },
     { label: 'Experience level', value: interviewLevel || '—' },
-    { label: 'Completed on', value: completedOn },
-  ]
-  const candidateDetails: { label: string; value: string }[] = [
-    { label: 'Name', value: fullName },
     { label: 'Email', value: user?.email || '—' },
     { label: 'Phone', value: formatPhoneForDisplay(user?.phone || '') || '—' },
+    { label: 'Completed on', value: completedOn },
     ...(location ? [{ label: 'Location', value: location }] : []),
   ]
 
-  const nextSteps: { title: string; body: string; done?: boolean; icon: ReactNode }[] = [
+  const nextSteps: { title: string; body: string; done?: boolean }[] = [
     {
       title: 'Interview submitted',
       body: `Your answers were saved securely on ${completedOn}.`,
       done: true,
-      icon: <path d="M5 12.5l4.5 4.5L19 7.5" />,
     },
     {
-      title: scoring || scoringFailed ? 'Your career report is on its way' : 'Your career report is ready',
-      body: 'Your score for each skill, your strengths, and what to work on next.',
-      icon: (
-        <>
-          <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />
-        </>
-      ),
+      title: scoring || scoringFailed ? 'Your career report is being prepared' : 'Your career report is ready',
+      body: 'See your score for each skill, your strengths, and what to work on next.',
+      done: !scoring && !scoringFailed && score != null,
     },
     {
-      title: 'Explore matched jobs',
-      body: 'Your dashboard shows roles that fit this interview and your profile.',
-      icon: (
-        <>
-          <rect x="3" y="7" width="18" height="13" rx="2" />
-          <path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-        </>
-      ),
+      title: 'Explore job matches',
+      body: 'Your dashboard now shows roles that match this interview and your profile.',
     },
   ]
 
   return (
     <div className={styles.page}>
       <header className={styles.top}>
-        <BrandLogo to="/" size="md" />
+        <div className={styles.topInner}>
+          <BrandLogo to="/" size="md" />
+          <button
+            type="button"
+            className={styles.topAction}
+            onClick={() => void openDashboard()}
+            disabled={opening}
+          >
+            {opening ? 'Opening…' : 'Go to dashboard'}
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M5 12h14M13 6l6 6-6 6" />
+            </svg>
+          </button>
+        </div>
       </header>
 
       <main className={styles.main}>
-        <div className={styles.shell}>
-          {/* ── Hero ── */}
-          <section className={styles.hero} aria-labelledby="complete-title">
-            {headline.celebrate ? <CelebrationMark burst /> : null}
-            <p className={styles.status} aria-hidden="true">
-              <Icon
-                path={
-                  <>
-                    <rect x="5" y="10.5" width="14" height="9.5" rx="2" />
-                    <path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" />
-                  </>
-                }
-              />
-              <span>Interview submitted and saved securely</span>
-            </p>
+        <section className={styles.card} aria-labelledby="complete-title">
+          <div className={styles.hero}>
+            <CelebrationMark
+              burst={headline.celebrate}
+              tone={endedEarly || (score != null && score < 50) ? 'neutral' : 'brand'}
+            />
             <h1 id="complete-title" className={styles.title}>
               {headline.title}
             </h1>
+            {/* Visible confirmation; the live region below carries the same words for screen readers. */}
+            <p className={styles.status} aria-hidden="true">
+              <svg
+                viewBox="0 0 24 24"
+                width="15"
+                height="15"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <rect x="5" y="10.5" width="14" height="9.5" rx="2" />
+                <path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" />
+              </svg>
+              <span>Interview submitted and saved securely</span>
+            </p>
             <p className="ds-sr-only" role="status" aria-live="polite">
               {announced ? 'Interview submitted and saved securely.' : ''}
-            </p>
-            <p className={styles.lede}>
-              Thank you for your time
-              {first && !headline.title.includes(first) ? `, ${first}` : ''}.{' '}
-              {scoring || scoringFailed
-                ? 'We are scoring your answers now — it only takes a moment.'
-                : 'Here is how it went, and what comes next.'}
             </p>
             {endedEarly ? (
               <p className={styles.notice} role="status" data-testid="ended-early-reason">
                 {interviewEndedEarlyReason(result)}
               </p>
             ) : null}
-          </section>
+            <p className={styles.lede}>
+              Thank you for your time and thoughtful answers.{' '}
+              {scoring || scoringFailed
+                ? 'Your score will appear here in a moment.'
+                : 'Your career report is ready on your dashboard.'}
+            </p>
+          </div>
 
-          {/* ── Result: score + details ── */}
-          <section className={styles.result} aria-labelledby="summary-title">
+          <section className={styles.summary} aria-labelledby="summary-title">
             <h2 id="summary-title" className="ds-sr-only">
               Interview summary
             </h2>
-            <div className={styles.scorePanel} aria-live="polite" aria-busy={scoring || undefined}>
-              <span className={styles.panelLabel}>{provisional ? 'Provisional score' : 'Overall score'}</span>
-              <ScoreRing score={score} tone={band?.tone ?? 'neutral'} scoring={scoring} />
-              {scoring ? (
-                <span className="ds-pill ds-pill--neutral">
-                  <span className="ds-spinner" aria-hidden="true" />
-                  Scoring your answers…
+            <div className={styles.scoreRow} aria-live="polite" aria-busy={scoring || undefined}>
+              <div className={styles.scoreBlock}>
+                <span className={styles.scoreLabel}>{provisional ? 'Provisional score' : 'Overall score'}</span>
+                <span className={styles.scoreValue}>
+                  {score != null ? score : '—'}
+                  <span className={styles.scoreMax}>/100</span>
                 </span>
-              ) : (
-                <span className={`ds-pill ds-pill--dot ds-pill--${band ? band.tone : 'neutral'}`}>
-                  {band ? band.label : 'Not scored'}
-                </span>
-              )}
-              {band && !scoring ? <p className={styles.scoreNote}>{band.note}</p> : null}
+              </div>
+              <div className={styles.scoreMeta}>
+                {qaRows.length > 0 ? (
+                  <span className={styles.answeredPill}>
+                    {answeredCount} of {qaRows.length} answered
+                  </span>
+                ) : null}
+                {scoring ? (
+                  <span className="ds-pill ds-pill--neutral">
+                    <span className="ds-spinner" aria-hidden="true" />
+                    Scoring your answers…
+                  </span>
+                ) : (
+                  <span className={`ds-pill ds-pill--dot ds-pill--${band ? band.tone : 'neutral'}`}>
+                    {band ? band.label : 'Not scored'}
+                  </span>
+                )}
+              </div>
             </div>
 
-            <div className={styles.detailsPanel}>
-              <div className={styles.detailGroup}>
-                <h3 className={styles.groupTitle}>Interview</h3>
-                <dl className={styles.details}>
-                  {interviewDetails.map((row) => (
-                    <div key={row.label} className={styles.row}>
-                      <dt>{row.label}</dt>
-                      <dd>{row.value}</dd>
-                    </div>
-                  ))}
-                </dl>
-              </div>
-              <div className={styles.detailGroup}>
-                <h3 className={styles.groupTitle}>You</h3>
-                <dl className={styles.details}>
-                  {candidateDetails.map((row) => (
-                    <div key={row.label} className={styles.row}>
-                      <dt>{row.label}</dt>
-                      <dd>{row.value}</dd>
-                    </div>
-                  ))}
-                </dl>
-              </div>
-            </div>
+            <dl className={styles.details}>
+              {details.map((row) => (
+                <div key={row.label} className={styles.row}>
+                  <dt>{row.label}</dt>
+                  <dd>{row.value}</dd>
+                </div>
+              ))}
+            </dl>
           </section>
 
           {scoringFailed ? (
@@ -293,69 +322,119 @@ export function InterviewCompletePage() {
             </p>
           ) : null}
 
-          {/* ── What happens next ── */}
+          {qaRows.length > 0 ? (
+            <section className={styles.qaSection} aria-labelledby="qa-table-title">
+              <div className={styles.qaHeader}>
+                <div className={styles.qaTitleRow}>
+                  <h2 id="qa-table-title" className={styles.sectionTitle}>
+                    Questions &amp; answers
+                  </h2>
+                  <span className={styles.qaCount}>
+                    {qaRows.length} {qaRows.length === 1 ? 'question' : 'questions'}
+                  </span>
+                </div>
+                <p className={styles.qaSubtitle}>
+                  Full transcript of every question Ava asked and your recorded response.
+                </p>
+              </div>
+              <div className={styles.qaTableWrap}>
+                <table className={styles.qaTable}>
+                  <thead>
+                    <tr>
+                      <th scope="col">Category</th>
+                      <th scope="col">Questions Asked</th>
+                      <th scope="col">Answered</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {qaRows.map((row) => (
+                      <tr key={row.index}>
+                        <td data-label="Category" className={styles.qaCatCell}>
+                          <span
+                            className={[styles.qaBadge, QA_TONE_CLASS[row.categoryTone]]
+                              .filter(Boolean)
+                              .join(' ')}
+                          >
+                            {row.category}
+                          </span>
+                        </td>
+                        <td data-label="Questions Asked" className={styles.qaQuestionCell}>
+                          <span className={styles.qaNum}>Q{row.index}</span>
+                          <span>{row.question}</span>
+                        </td>
+                        <td
+                          data-label="Answered"
+                          className={
+                            row.answered
+                              ? styles.qaAnswerCell
+                              : `${styles.qaAnswerCell} ${styles.qaUnanswered}`
+                          }
+                        >
+                          {row.answer}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          ) : null}
+
           <section className={styles.next} aria-labelledby="next-title">
             <h2 id="next-title" className={styles.sectionTitle}>
               What happens next
             </h2>
-            <ol className={styles.steps}>
+            <ol className={styles.timeline}>
               {nextSteps.map((step, i) => (
                 <li key={step.title} className={step.done ? `${styles.step} ${styles.stepDone}` : styles.step}>
-                  <span className={styles.stepIcon} aria-hidden="true">
-                    <Icon path={step.icon} />
+                  <span className={styles.stepMarker} aria-hidden="true">
+                    {step.done ? (
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M5 12.5l4.5 4.5L19 7.5" />
+                      </svg>
+                    ) : (
+                      i + 1
+                    )}
                   </span>
-                  <span className={styles.stepNumber} aria-hidden="true">
-                    {step.done ? 'Done' : `Step ${i + 1}`}
-                  </span>
-                  <h3 className={styles.stepTitle}>
-                    {step.title}
-                    {step.done ? <span className="ds-sr-only"> (done)</span> : null}
-                  </h3>
-                  <p className={styles.stepText}>{step.body}</p>
+                  <div className={styles.stepBody}>
+                    <h3 className={styles.stepTitle}>
+                      {step.title}
+                      {step.done ? <span className="ds-sr-only"> (done)</span> : null}
+                    </h3>
+                    <p className={styles.stepText}>{step.body}</p>
+                  </div>
                 </li>
               ))}
             </ol>
           </section>
 
-          {/* ── Actions ── */}
           <div className={styles.actions}>
-            <div className={styles.buttons}>
-              <button
-                type="button"
-                className={styles.cta}
-                onClick={() => void leaveTo('dashboard')}
-                disabled={Boolean(opening)}
-                aria-busy={opening === 'dashboard' || undefined}
-              >
-                {opening === 'dashboard' ? (
-                  <>
-                    <span className="ds-spinner" aria-hidden="true" />
-                    Opening your dashboard…
-                  </>
-                ) : (
-                  <>
-                    View dashboard
-                    <Icon path={<path d="M5 12h14M13 6l6 6-6 6" />} />
-                  </>
-                )}
-              </button>
-              {reportReady ? (
-                <button
-                  type="button"
-                  className={styles.secondary}
-                  onClick={() => void leaveTo('report')}
-                  disabled={Boolean(opening)}
-                  aria-busy={opening === 'report' || undefined}
-                >
-                  {opening === 'report' ? 'Opening your report…' : 'Open your career report'}
-                </button>
-              ) : null}
-            </div>
+            <button
+              type="button"
+              className={styles.cta}
+              onClick={() => void openDashboard()}
+              disabled={opening}
+              aria-busy={opening || undefined}
+            >
+              {opening ? (
+                <>
+                  <span className="ds-spinner" aria-hidden="true" />
+                  Opening your dashboard…
+                </>
+              ) : (
+                <>
+                  View dashboard
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M5 12h14M13 6l6 6-6 6" />
+                  </svg>
+                </>
+              )}
+            </button>
             <p className={styles.dispute}>
               Think this score is wrong? <Link to="/contact">Tell us</Link> and we will review it.
             </p>
           </div>
-        </div>
+        </section>
       </main>
     </div>
   )

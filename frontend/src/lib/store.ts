@@ -1,6 +1,7 @@
 import type { ProfileFormData } from '../data/wizard'
 import { normalizeMetrics } from '../data/wizard'
 import { resolveCandidateNameFrom } from './candidateName'
+import { clearCrossAccountSessionFlags } from './onboardingProgress'
 
 export type UserRole = 'jobseeker' | 'employer'
 
@@ -18,6 +19,10 @@ export type User = {
   phone?: string
   /** Neon org scope for employer accounts (API session sync). */
   primaryOrganizationId?: string
+  /** True only for the single platform admin account configured in .env. */
+  isAdmin?: boolean
+  /** True when an organization was provisioned with a temporary password and must change it on first login. */
+  mustChangePassword?: boolean
   createdAt: string
 }
 
@@ -53,6 +58,7 @@ export type SavedProfile = Omit<ProfileFormData, 'resumeFile'> & {
 export type AnswerAnalysis = {
   question: string
   answer: string
+  category?: string
   score: number
   wordCount: number
   keywordsHit: string[]
@@ -589,6 +595,7 @@ export async function login(email: string, password: string): Promise<User | nul
 export function logout() {
   localStorage.removeItem(SESSION_KEY)
   localStorage.removeItem('hireright.apiToken')
+  clearCrossAccountSessionFlags()
   window.dispatchEvent(new Event('hireright-auth'))
 }
 
@@ -602,7 +609,7 @@ export function clearEmployerPortalCache(): void {
 /** Merge API `/me` user into local session (Neon / cookie auth). */
 export function persistLoggedInUser(
   input: Pick<User, 'id' | 'name' | 'email'> &
-    Partial<Pick<User, 'role' | 'companyName' | 'phone' | 'primaryOrganizationId'>>,
+    Partial<Pick<User, 'role' | 'companyName' | 'phone' | 'primaryOrganizationId' | 'isAdmin' | 'mustChangePassword'>>,
 ): User {
   const email = input.email.trim().toLowerCase()
   const users = readUsers()
@@ -620,6 +627,8 @@ export function persistLoggedInUser(
       phone: input.phone ?? users[idx].phone,
       primaryOrganizationId:
         input.primaryOrganizationId ?? users[idx].primaryOrganizationId,
+      isAdmin: input.isAdmin ?? users[idx].isAdmin,
+      mustChangePassword: input.mustChangePassword ?? users[idx].mustChangePassword,
     }
     writeUsers(users)
     localStorage.setItem(SESSION_KEY, email)
@@ -635,6 +644,8 @@ export function persistLoggedInUser(
     companyName: input.companyName,
     phone: input.phone,
     primaryOrganizationId: input.primaryOrganizationId,
+    isAdmin: input.isAdmin,
+    mustChangePassword: input.mustChangePassword,
     createdAt: new Date().toISOString(),
   }
   users.push(user)

@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import os
-
 import hmac
+import os
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -17,6 +16,18 @@ def _llm_configured() -> bool:
     from app.services.gemini_client import gemini_configured
 
     return gemini_configured()
+
+
+def _stt_configured() -> bool:
+    from app.services.stt import stt_enabled
+
+    return stt_enabled()
+
+
+def _streaming_stt_configured() -> bool:
+    from app.services.streaming_stt import streaming_stt_enabled
+
+    return streaming_stt_enabled()
 
 
 def _failover_summary() -> dict:
@@ -126,6 +137,8 @@ async def _health_full() -> dict:
             "faceIntegrityClient": True,
             "openrouterActive": bool(os.environ.get("OPENROUTER_API_KEY")),
             "groqWhisper": False,
+            "geminiStt": _stt_configured(),
+            "streamingStt": _streaming_stt_configured(),
             "sileroVadClient": True,
             "moonshineSttClient": True,
             "deepFilterNet3Client": True,

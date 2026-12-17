@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from typing import Any
 
@@ -15,7 +16,14 @@ from app.db.store import (
     save_db as persist_db,
     save_session_token,
 )
-from app.db.finders import find_organization, find_plan, find_user, memberships_for_user, subscription_for_org
+from app.db.finders import (
+    find_organization,
+    find_plan,
+    find_user,
+    memberships_for_user,
+    prime_user_and_tenant,
+    subscription_for_org,
+)
 from app.node_config import config
 from app.server import ratelimit
 
@@ -139,7 +147,11 @@ def client_ip(request: Request) -> str:
 # Entries live briefly and are dropped on logout / password reset (forget_sessions). The cache is per worker
 # process: a logout or password reset handled by ANOTHER worker takes effect here within this TTL (V-18), so it is
 # kept short. SESSION_CACHE_TTL_SECONDS=0 disables it.
-_SESSION_CACHE: dict[str, tuple[str, float]] = {}
+from collections import OrderedDict
+
+_SESSION_CACHE: OrderedDict[str, tuple[str, float]] = OrderedDict()
+_SESSION_CACHE_LOCK = threading.RLock()
+_SESSION_CACHE_MAX = 25000
 try:
     _SESSION_CACHE_TTL_S = max(0.0, float(__import__("os").environ.get("SESSION_CACHE_TTL_SECONDS", "20") or 20))
 except ValueError:
@@ -147,30 +159,36 @@ except ValueError:
 
 
 def _cached_session_email(token: str) -> str | None:
-    hit = _SESSION_CACHE.get(token)
-    if not hit:
-        return None
-    email, expires = hit
-    if time.monotonic() >= expires:
-        _SESSION_CACHE.pop(token, None)
-        return None
-    return email
+    with _SESSION_CACHE_LOCK:
+        hit = _SESSION_CACHE.get(token)
+        if not hit:
+            return None
+        email, expires = hit
+        if time.monotonic() >= expires:
+            _SESSION_CACHE.pop(token, None)
+            return None
+        _SESSION_CACHE.move_to_end(token)
+        return email
 
 
 def remember_session(token: str, email: str) -> None:
     if _SESSION_CACHE_TTL_S <= 0:
         return
-    if len(_SESSION_CACHE) > 5000:
-        _SESSION_CACHE.clear()
-    _SESSION_CACHE[token] = (email, time.monotonic() + _SESSION_CACHE_TTL_S)
+    with _SESSION_CACHE_LOCK:
+        if token in _SESSION_CACHE:
+            _SESSION_CACHE.move_to_end(token)
+        _SESSION_CACHE[token] = (email, time.monotonic() + _SESSION_CACHE_TTL_S)
+        while len(_SESSION_CACHE) > _SESSION_CACHE_MAX:
+            _SESSION_CACHE.popitem(last=False)
 
 
 def forget_sessions(*, token: str | None = None, email: str | None = None) -> None:
-    if token:
-        _SESSION_CACHE.pop(token, None)
-    if email:
-        for t in [t for t, (e, _) in _SESSION_CACHE.items() if e == email]:
-            _SESSION_CACHE.pop(t, None)
+    with _SESSION_CACHE_LOCK:
+        if token:
+            _SESSION_CACHE.pop(token, None)
+        if email:
+            for t in [t for t, (e, _) in _SESSION_CACHE.items() if e == email]:
+                _SESSION_CACHE.pop(t, None)
 
 
 async def require_auth_email(request: Request) -> str:
@@ -243,6 +261,45 @@ def merge_interview_profile(db: dict[str, Any], email: str, body_profile: dict |
     return apply_resume_name(merged, account.get("name") if account else "")
 
 
+ONBOARDING_COMPLETE_STEPS = 5
+
+
+def mark_candidate_onboarding_complete(
+    db: dict[str, Any],
+    email: str,
+    *,
+    interview_notes: str | None = None,
+    started_interview: bool = False,
+) -> bool:
+    """Ensure a candidate who started an interview or booked a slot does not get sent back to onboarding."""
+    em = str(email or "").strip().lower()
+    if not em:
+        return False
+    profiles = db.setdefault("profiles", {})
+    prev = dict(profiles.get(em) or {})
+    changed = False
+    try:
+        current_steps = int(prev.get("completedSteps") or 0)
+    except (TypeError, ValueError):
+        current_steps = 0
+    if current_steps < ONBOARDING_COMPLETE_STEPS:
+        prev["completedSteps"] = ONBOARDING_COMPLETE_STEPS
+        changed = True
+    if started_interview and not prev.get("hasStartedInterview"):
+        prev["hasStartedInterview"] = True
+        changed = True
+    if interview_notes and not str(prev.get("interviewNotes") or "").startswith("Scheduled:"):
+        prev["interviewNotes"] = interview_notes
+        changed = True
+    if not changed:
+        return False
+    from datetime import datetime, timezone
+
+    prev["updatedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    profiles[em] = prev
+    return True
+
+
 def merge_turn_into_interview_history(history: list, last_question: dict | None, last_answer: str) -> list:
     # Browser-supplied: keep only well-formed turns (junk here was an AttributeError -> 500).
     lst = [t for t in (history if isinstance(history, list) else []) if isinstance(t, dict)]
@@ -299,29 +356,47 @@ async def require_employer_tenant(request: Request, db: dict[str, Any]) -> dict 
     from fastapi import HTTPException
 
     email = await require_auth_email(request)
-    user = await asyncio.to_thread(find_user, db, email=email)
+
+    def _load() -> tuple[dict | None, dict[str, Any]]:
+        prime_user_and_tenant(db, email)
+        u = find_user(db, email=email)
+        if not u or u.get("role") != "employer":
+            return u, {}
+        return u, tenant_context_for_user(db, u)
+
+    user, tenant = await asyncio.to_thread(_load)
     if not user or user.get("role") != "employer":
         raise HTTPException(status_code=403, detail="Employer account required.")
-    tenant = await asyncio.to_thread(tenant_context_for_user, db, user)
-    if not tenant.get("organization") or not tenant["organization"].get("id"):
+    org = tenant.get("organization")
+    if not org or not org.get("id"):
         raise HTTPException(status_code=403, detail="No organization linked to this employer account.")
+    if (org or {}).get("status") not in (None, "", "active"):
+        raise HTTPException(status_code=403, detail="Organization access is suspended.")
     member_role = (tenant.get("membership") or {}).get("role") or ""
     if member_role not in ("owner", "admin", "recruiter"):
         raise HTTPException(status_code=403, detail="Recruiter access required for this organization.")
     return {"user": user, "tenant": tenant}
 
 
-def is_platform_admin(email: str | None) -> bool:
-    """Platform admins (ADMIN_EMAILS, comma separated) are the only accounts allowed to view interview video."""
-    import os
-
-    wanted = (email or "").strip().lower()
-    if not wanted:
-        return False
-    allowed = {e.strip().lower() for e in (os.environ.get("ADMIN_EMAILS") or "").split(",") if e.strip()}
-    if config.allow_demo_accounts:
-        allowed.add("admin@hireright.com")
-    return wanted in allowed
+def require_org_permission(tenant: dict[str, Any] | None, perm_key: str) -> None:
+    """Enforce an organization-level permission flag (defaults to True unless explicitly False)."""
+    if not isinstance(tenant, dict):
+        return
+    if "organization" in tenant:
+        org = tenant.get("organization") or {}
+    elif isinstance(tenant.get("tenant"), dict) and "organization" in tenant["tenant"]:
+        org = tenant["tenant"].get("organization") or {}
+    else:
+        org = tenant
+    if not isinstance(org, dict):
+        return
+    perms = org.get("permissions")
+    if not isinstance(perms, dict) or perm_key not in perms:
+        settings = org.get("settings")
+        if isinstance(settings, dict) and isinstance(settings.get("permissions"), dict):
+            perms = settings["permissions"]
+    if isinstance(perms, dict) and perms.get(perm_key) is False:
+        raise HTTPException(status_code=403, detail=f"Organization permission '{perm_key}' is disabled.")
 
 
 async def read_json_body(request: Request) -> dict:

@@ -19,6 +19,14 @@ import { accountDisplayName, getUser } from '../lib/store'
 import { useMarketingReveal } from '../lib/useMarketingReveal'
 import styles from './ContactPage.module.css'
 
+function firstContactErrorFieldId(errors: ContactFieldErrors): string | null {
+  if (errors.name) return 'contact-name'
+  if (errors.email) return 'contact-email'
+  if (errors.message) return 'contact-message'
+  if (errors.consent) return 'contact-consent'
+  return null
+}
+
 function safeAccountName(): string {
   try {
     return typeof localStorage !== 'undefined' ? accountDisplayName() : ''
@@ -37,9 +45,11 @@ function safeUserEmail(): string {
 
 export function ContactPage() {
   const [params, setParams] = useSearchParams()
-  const initialMode: ContactMode = params.get('demo') === '1' ? 'demo' : 'support'
+  const initialMode: ContactMode =
+    params.get('demo') === '1' ? 'demo' : params.get('complaint') === '1' ? 'complaint' : 'support'
   const [mode, setMode] = useState<ContactMode>(initialMode)
   const isDemo = mode === 'demo'
+  const isComplaint = mode === 'complaint'
 
   const [sent, setSent] = useState(false)
   const [name, setName] = useState(() => safeAccountName())
@@ -58,7 +68,8 @@ export function ContactPage() {
   const quickAnswersReveal = useMarketingReveal<HTMLUListElement>()
 
   useEffect(() => {
-    const urlMode: ContactMode = params.get('demo') === '1' ? 'demo' : 'support'
+    const urlMode: ContactMode =
+      params.get('demo') === '1' ? 'demo' : params.get('complaint') === '1' ? 'complaint' : 'support'
     setMode(urlMode)
   }, [params])
 
@@ -70,20 +81,26 @@ export function ContactPage() {
 
   function switchMode(newMode: ContactMode) {
     setMode(newMode)
+    setSent(false)
     setError('')
     setFieldErrors({})
     const nextParams = new URLSearchParams(params)
     if (newMode === 'demo') {
       nextParams.set('demo', '1')
+      nextParams.delete('complaint')
+    } else if (newMode === 'complaint') {
+      nextParams.set('complaint', '1')
+      nextParams.delete('demo')
     } else {
       nextParams.delete('demo')
+      nextParams.delete('complaint')
     }
     setParams(nextParams, { replace: true })
     setMessage((prev) => nextMessageForModeSwitch(prev, newMode))
   }
 
   function handleTabKeys(e: KeyboardEvent<HTMLButtonElement>, current: ContactMode) {
-    const order: ContactMode[] = ['demo', 'support']
+    const order: ContactMode[] = ['demo', 'support', 'complaint']
     const idx = order.indexOf(current)
     let nextIdx: number | null = null
     if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length
@@ -104,7 +121,9 @@ export function ContactPage() {
 
     const errors = validateContactForm({ name, email, message, dataConsent })
     setFieldErrors(errors)
-    if (Object.keys(errors).length > 0) {
+    const firstInvalidId = firstContactErrorFieldId(errors)
+    if (firstInvalidId) {
+      document.getElementById(firstInvalidId)?.focus()
       return
     }
 
@@ -148,8 +167,7 @@ export function ContactPage() {
               Let&apos;s talk about your <em className={styles.serif}>next step.</em>
             </h1>
             <p className={styles.heroLead}>
-              Book a live walkthrough for your hiring team, or send a question about your interview, 360° Career
-              Report, or ₹89 retake.
+              Book a live team walkthrough, or ask about your interview, 360° Report, or ₹89 retake.
             </p>
 
             <div className={styles.modeSwitcher} role="tablist" aria-label="Enquiry type">
@@ -171,13 +189,26 @@ export function ContactPage() {
                 role="tab"
                 id="contact-tab-support"
                 aria-controls="contact-form-panel"
-                aria-selected={!isDemo}
-                tabIndex={!isDemo ? 0 : -1}
-                className={`${styles.modeBtn} ${!isDemo ? styles.modeBtnActive : ''}`}
+                aria-selected={mode === 'support'}
+                tabIndex={mode === 'support' ? 0 : -1}
+                className={`${styles.modeBtn} ${mode === 'support' ? styles.modeBtnActive : ''}`}
                 onClick={() => switchMode('support')}
                 onKeyDown={(e) => handleTabKeys(e, 'support')}
               >
                 Candidate &amp; general support
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="contact-tab-complaint"
+                aria-controls="contact-form-panel"
+                aria-selected={isComplaint}
+                tabIndex={isComplaint ? 0 : -1}
+                className={`${styles.modeBtn} ${isComplaint ? styles.modeBtnActive : ''}`}
+                onClick={() => switchMode('complaint')}
+                onKeyDown={(e) => handleTabKeys(e, 'complaint')}
+              >
+                File a complaint
               </button>
             </div>
           </div>
@@ -190,18 +221,24 @@ export function ContactPage() {
             <div
               id="contact-form-panel"
               role="tabpanel"
-              aria-labelledby={isDemo ? 'contact-tab-demo' : 'contact-tab-support'}
+              aria-labelledby={`contact-tab-${mode}`}
               tabIndex={0}
               className={styles.formCard}
             >
               <div className={styles.formIntro}>
                 <h2 className={styles.formHeading}>
-                  {isDemo ? 'See HireRighttt in action' : 'Get candidate or billing help'}
+                  {isDemo
+                    ? 'See FynTalent in action'
+                    : isComplaint
+                      ? 'File a formal complaint'
+                      : 'Get candidate or billing help'}
                 </h2>
                 <p className={styles.formSub}>
                   {isDemo
-                    ? 'Tell us about your team and the roles you hire for. We will arrange a tailored walkthrough.'
-                    : 'Have a question about your AI interview, 360° Career Report, ₹89 retake, or account data? Send a note below.'}
+                    ? 'Tell us about your team and the roles you hire for, and we will arrange a walkthrough.'
+                    : isComplaint
+                      ? 'Tell us what went wrong with your session, payment, or privacy so our team can investigate.'
+                      : 'Ask about your interview, 360° Career Report, ₹89 retake, or account data.'}
                 </p>
               </div>
 
@@ -210,10 +247,12 @@ export function ContactPage() {
                   <span className={styles.successIcon} aria-hidden="true">
                     <HrIcon name="check" size={24} strokeWidth={2.5} />
                   </span>
-                  <h3 className={styles.successTitle}>Message saved to our support queue</h3>
+                  <h3 className={styles.successTitle}>
+                    {isComplaint ? 'Complaint logged for review' : 'Message saved to our support queue'}
+                  </h3>
                   <p className={styles.successText}>
                     Thanks, <strong>{name.trim() || 'there'}</strong>. Your{' '}
-                    {isDemo ? 'team walkthrough enquiry' : 'support message'} from{' '}
+                    {isDemo ? 'team walkthrough enquiry' : isComplaint ? 'complaint report' : 'support message'} from{' '}
                     <strong>{email.trim() || 'your email'}</strong> has been saved and will be reviewed during business
                     hours (Mon – Fri, 9:00 AM – 7:00 PM IST).
                   </p>
@@ -295,7 +334,11 @@ export function ContactPage() {
 
                   <div className={styles.inputGroup}>
                     <label htmlFor="contact-message" className={styles.label}>
-                      {isDemo ? 'What roles are you hiring for?' : 'How can we help?'}
+                      {isDemo
+                        ? 'What roles are you hiring for?'
+                        : isComplaint
+                          ? 'What would you like to report?'
+                          : 'How can we help?'}
                     </label>
                     <textarea
                       id="contact-message"
@@ -305,7 +348,9 @@ export function ContactPage() {
                       placeholder={
                         isDemo
                           ? 'Share the roles you hire for, approximate monthly applicant volume, or what you would like to inspect.'
-                          : 'Describe your question about your interview, 360° Career Report, ₹89 retake, or account...'
+                          : isComplaint
+                            ? 'Share what happened, relevant dates or session details, and how we can address it.'
+                            : 'Describe your question about your interview, 360° Career Report, ₹89 retake, or account...'
                       }
                       value={message}
                       aria-invalid={Boolean(fieldErrors.message) || undefined}
@@ -340,7 +385,7 @@ export function ContactPage() {
                         }}
                       />
                       <span>
-                        I consent to HireRighttt processing my contact details to reply to this enquiry, as outlined in
+                        I consent to FynTalent processing my contact details to reply to this enquiry, as outlined in
                         the{' '}
                         <Link to="/privacy" className={styles.inlineLink}>
                           Privacy Policy
@@ -408,7 +453,7 @@ export function ContactPage() {
                   </div>
                 </div>
                 <p className={styles.railNote}>
-                  Messages sent through the form are stored in our support queue and reviewed during IST business hours.
+                  Form enquiries go straight to our support queue for review during IST business hours.
                 </p>
               </div>
 
@@ -421,9 +466,9 @@ export function ContactPage() {
                     <h2 className={styles.railTitle}>What we cover in a walkthrough</h2>
                   </div>
                   <ol className={styles.agendaList}>
-                    <li>Posting a JD (30–20,000 chars) &amp; generating shareable /apply/:code links</li>
-                    <li>Running 20-minute JD-first AI interviews (always ₹0 for applicants)</li>
-                    <li>Reviewing 65/35 rankings, transcripts, and employer-only VideoProctorTimeline markers</li>
+                    <li>Posting a role &amp; sharing apply links</li>
+                    <li>20-min role interviews (always ₹0 for applicants)</li>
+                    <li>Reviewing rankings, transcripts &amp; proctor markers</li>
                   </ol>
                   <p className={styles.railShortcut}>
                     Want to explore right away?{' '}
@@ -481,8 +526,8 @@ export function ContactPage() {
                 </span>
                 <h3 className={styles.quickTitle}>Pricing &amp; ₹89 optional retakes</h3>
                 <p className={styles.quickText}>
-                  Creating an account, taking your first 15-minute career interview, and completing employer-invited job
-                  interviews are ₹0. An optional career retake is ₹89 via Razorpay INR.
+                  Your first 15-minute career interview and all employer-invited interviews are ₹0. An optional career
+                  retake is ₹89.
                 </p>
                 <Link to="/pricing" className={styles.inlineLink}>
                   See Pricing &amp; FAQ <span aria-hidden="true">→</span>
@@ -495,8 +540,8 @@ export function ContactPage() {
                 </span>
                 <h3 className={styles.quickTitle}>Hiring team workflow &amp; 360° scorecard</h3>
                 <p className={styles.quickText}>
-                  Open a free organisation workspace, post a JD (30–20,000 chars), invite up to 50 candidates a day,
-                  and inspect recordings with transcripts alongside 65/35 rankings.
+                  Open a free workspace, post your role, send up to 50 invites a day, and review 65/35 rankings with
+                  transcripts and recordings.
                 </p>
                 <Link to="/organizations" className={styles.inlineLink}>
                   Explore Organisations <span aria-hidden="true">→</span>
@@ -509,12 +554,12 @@ export function ContactPage() {
                 </span>
                 <h3 className={styles.quickTitle}>AI fairness &amp; data privacy</h3>
                 <p className={styles.quickText}>
-                  Interviews start only with consent, single-person camera checks avoid biometric facial recognition, and
-                  candidates switch marketplace or private visibility anytime.
+                  Interviews start only with consent, single-person camera checks avoid facial recognition, and you
+                  control profile visibility.
                 </p>
                 <p className={styles.quickLinksRow}>
                   <Link to="/why" className={styles.inlineLink}>
-                    Why HireRighttt <span aria-hidden="true">→</span>
+                    Why FynTalent <span aria-hidden="true">→</span>
                   </Link>
                   <span aria-hidden="true">·</span>
                   <Link to="/privacy" className={styles.inlineLink}>

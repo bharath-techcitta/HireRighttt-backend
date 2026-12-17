@@ -1,115 +1,93 @@
 import type { MouseEvent } from 'react'
 import { Link } from 'react-router-dom'
+import { HrIcon } from '../../components/HrIcon'
 import { InterviewerPortrait } from '../../components/interview/InterviewerPortrait'
 import { defaultInterviewer } from '../../lib/interviewerPersona'
-import { SECTION_ID, onSectionLinkClick } from './scrollToSection'
+import { HERO_CONTENT } from './content'
+import { SECTION_ID, scrollToSection } from './scrollToSection'
 import styles from '../HomePage.module.css'
 
 type Props = { onStart: (e: MouseEvent<HTMLButtonElement>) => void }
 
-const HERO_ROLES = [
-  { role: 'Product analyst', match: '82%' },
-  { role: 'Business analyst', match: '76%' },
-] as const
-
-/** Unclipped 7:5 product-led split hero rendered immediately at full opacity. */
+/** Simple two-column hero with clear actions and a lightweight Ava sample conversation. */
 export function HeroSection({ onStart }: Props) {
-  return (
-    <section className={styles.hero} aria-labelledby="hero-title">
-      <div className={styles.heroBackdrop} aria-hidden="true" />
+  const persona = defaultInterviewer()
+  const { preview } = HERO_CONTENT
 
+  return (
+    <section className={styles.hero} id={SECTION_ID.hero} tabIndex={-1} aria-labelledby="hero-title">
       <div className={`${styles.mkContainer} ${styles.heroGrid}`}>
         <div className={styles.heroCopy}>
-          <p className={styles.eyebrow}>AI career interviews</p>
+          <p className={styles.eyebrow}>{HERO_CONTENT.eyebrow}</p>
+
           <h1 id="hero-title" className={styles.heroTitle}>
-            There are plenty of jobs.
-            <br />
-            Which ones <em className={styles.serif}>fit you?</em>
+            {HERO_CONTENT.headlinePlain}{' '}
+            <em className={styles.serif}>{HERO_CONTENT.serifItalicAccent}</em>
           </h1>
-          <p className={styles.heroLead}>
-            Have a calm 15-minute conversation with Ava by voice or keyboard, then get an instant 360° Career Report.
-          </p>
+
+          <p className={styles.heroLead}>{HERO_CONTENT.subheadline}</p>
 
           <div className={styles.heroActions}>
             <Link to="/signup" state={{ explicitSignup: true }} className={styles.btnPrimary}>
-              Start free interview{' '}
-              <span aria-hidden="true" className={styles.arrow}>
-                →
-              </span>
+              Start free interview <HrIcon name="arrow-right" size={17} />
             </Link>
             <button type="button" className={styles.btnSecondary} onClick={onStart}>
               Try a sample question
             </button>
           </div>
 
-          <p className={styles.heroReassurance}>₹0 first interview &amp; job invites · Speak or type · ~15 minutes</p>
+          <p className={styles.heroReassurance}>{HERO_CONTENT.reassuranceLine}</p>
 
-          <p className={styles.heroBridges}>
+          <nav className={styles.heroBridges} aria-label="Quick links">
             <a
+              href={`#${SECTION_ID.how}`}
               className={styles.inlineLink}
-              href={`#${SECTION_ID.report}`}
-              onClick={(e) => onSectionLinkClick(e, SECTION_ID.report)}
+              onClick={(e) => {
+                e.preventDefault()
+                scrollToSection(SECTION_ID.how)
+              }}
             >
-              See sample 360° Report
+              How it works
             </a>
-            <span aria-hidden="true" className={styles.bridgeSep}>
+            <span className={styles.bridgeSep} aria-hidden="true">
               ·
             </span>
-            <span>
-              Hiring for a team?{' '}
-              <Link to="/organizations" className={styles.inlineLink}>
-                Explore Organisations <span aria-hidden="true">→</span>
-              </Link>
+            <Link to="/career-view" className={styles.inlineLink}>
+              Sample 360° Report
+            </Link>
+            <span className={styles.bridgeSep} aria-hidden="true">
+              ·
             </span>
-          </p>
+            <Link to="/organizations" className={styles.inlineLink}>
+              For hiring teams <span aria-hidden="true">→</span>
+            </Link>
+          </nav>
         </div>
 
-        <figure className={styles.heroFigure} aria-labelledby="hero-showcase-caption">
-          <div className={styles.heroShowcase}>
-            <div className={styles.showcaseHead}>
-              <div className={styles.showcaseIdentity}>
-                <span className={styles.avaDot} aria-hidden="true">
-                  <InterviewerPortrait persona={defaultInterviewer()} px={32} alt="" name="Ava" eager />
-                </span>
-                <span className={styles.showcaseTitle}>Ava · Career preview</span>
-              </div>
-              <span className={styles.showcasePill}>Illustrative sample</span>
+        <div className={styles.previewFrame} aria-label="Illustrative conversation with Ava">
+          <div className={styles.previewHead}>
+            <span className={styles.avaAvatar}>
+              <InterviewerPortrait persona={persona} px={40} alt="" name={preview.avaName} eager />
+            </span>
+            <div className={styles.avaMeta}>
+              <strong className={styles.avaName}>{preview.avaName}</strong>
+              <span className={styles.avaRole}>{preview.avaRole}</span>
             </div>
-
-            <div className={styles.showcaseTop}>
-              <div className={styles.showcaseRolesWrap}>
-                <p className={styles.sampleLabel}>Roles that fit</p>
-                <ul className={styles.showcaseRoles}>
-                  {HERO_ROLES.map((item) => (
-                    <li key={item.role} className={styles.showcaseRoleRow}>
-                      <span className={styles.showcaseRoleName}>{item.role}</span>
-                      <span className={styles.showcaseRoleMatch}>{item.match}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-
-              <div className={styles.scoreChip}>
-                <span className={styles.scoreChipLabel}>Career Score</span>
-                <span className={styles.scoreChipValue}>72</span>
-              </div>
-            </div>
-
-            <div className={styles.showcaseDialogue}>
-              <div className={styles.dialogueMeta}>
-                <span className={styles.dialogueSpeaker}>Ava asks</span>
-                <span className={styles.dialogueMode}>Voice or keyboard · 3:00 per question</span>
-              </div>
-              <p className={styles.dialogueQuote}>
-                &ldquo;Tell me about one project you owned — and what you&apos;d change if you built it again.&rdquo;
-              </p>
-            </div>
+            <span className={styles.previewTag}>{preview.badge}</span>
           </div>
 
-          <figcaption id="hero-showcase-caption" className={styles.caption}>
-            Illustrative sample of matching roles, score snapshot, and AI follow-up.
-          </figcaption>
-        </figure>
+          <div className={styles.previewTurn}>
+            <span className={styles.turnSpeaker}>Candidate</span>
+            <p className={styles.turnQuote}>“{preview.userLine}”</p>
+          </div>
+
+          <div className={`${styles.previewTurn} ${styles.previewTurnAva}`}>
+            <span className={styles.turnSpeakerBrand}>{preview.avaName}</span>
+            <p className={styles.turnQuote}>“{preview.avaLine}”</p>
+          </div>
+
+          <p className={styles.previewFoot}>{preview.footnote}</p>
+        </div>
       </div>
     </section>
   )

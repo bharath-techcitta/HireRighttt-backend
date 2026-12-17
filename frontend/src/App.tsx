@@ -23,6 +23,7 @@ const CareerViewPage = lazyPage('careerView', (m) => m.CareerViewPage)
 const LoginPage = lazyPage('auth', (m) => m.LoginPage)
 const LogoutPage = lazyPage('auth', (m) => m.LogoutPage)
 const SettingsPage = lazyPage('auth', (m) => m.SettingsPage)
+const ForceChangePasswordPage = lazyPage('auth', (m) => m.ForceChangePasswordPage)
 const SignupPage = lazyPage('auth', (m) => m.SignupPage)
 const OrganizationSignupPage = lazyPage('orgSignup', (m) => m.OrganizationSignupPage)
 const DashboardPage = lazyPage('appPages', (m) => m.DashboardPage)
@@ -97,8 +98,8 @@ function RedirectToCandidates() {
 }
 
 const ROUTE_TITLES: Record<string, string> = {
-  '/': 'HireRighttt — AI interviews that prove skills',
-  '/why': 'Why HireRighttt?',
+  '/': 'FynTalent — AI interviews that prove skills',
+  '/why': 'Why FynTalent?',
   '/pricing': 'Pricing',
   '/career-view': '360° Report',
   '/solutions': 'Solutions',
@@ -128,6 +129,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/interview/now': 'AI interview',
   '/interview/complete': 'Interview complete',
   '/admin': 'Admin',
+  '/change-password': 'Set your new password',
   '/logout': 'Signing out',
   '/forgot-password': 'Reset your password',
   '/reset-password': 'Choose a new password',
@@ -208,7 +210,7 @@ function AnimatedRoutes() {
   useEffect(() => {
     const title = routeTitle(location.pathname)
     if (!title) return
-    document.title = title.startsWith('HireRighttt') ? title : `${title} · HireRighttt`
+    document.title = title.startsWith('FynTalent') ? title : `${title} · FynTalent`
   }, [location.pathname])
 
   return (
@@ -419,6 +421,16 @@ function AnimatedRoutes() {
                 <Page>
                   <RequireAuth>
                     <SettingsPage />
+                  </RequireAuth>
+                </Page>
+              }
+            />
+            <Route
+              path="/change-password"
+              element={
+                <Page>
+                  <RequireAuth>
+                    <ForceChangePasswordPage />
                   </RequireAuth>
                 </Page>
               }

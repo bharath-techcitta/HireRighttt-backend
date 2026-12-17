@@ -9,13 +9,16 @@ import {
   duckNeuralSpeech,
   isNeuralSpeechReady,
   isNeuralVoiceEnabled,
+  neuralVoicePath,
   prefetchNeuralSpeech,
   restoreNeuralSpeech,
   setNeuralVoiceSession,
   speakNeural,
   unlockNeuralAudio,
   type NeuralVoicePath,
+  type SpeechVisemeMetrics,
 } from './neuralVoice'
+export type { SpeechVisemeMetrics }
 import {
   activeInterviewerOrDefault,
   setActiveInterviewer,
@@ -43,9 +46,9 @@ export function voiceScore(v: Pick<SpeechSynthesisVoice, 'lang' | 'name' | 'loca
   if (!lang.startsWith('en')) return -1000
 
   let score = 0
-  if (lang === 'en-us') score += 60
+  if (lang === 'en-in') score += 90
   else if (lang === 'en-gb') score += 55
-  else if (lang === 'en-in') score += 50
+  else if (lang === 'en-us') score += 50
   else if (lang === 'en-au' || lang === 'en-ca') score += 40
   else score += 20
 
@@ -74,7 +77,7 @@ const FEMALE_VOICE_NAMES =
  * A device voice's gender from its name (browsers do not expose it). Microsoft Ravi / Prabhat are male, Heera /
  * Neerja female; Google's unlabelled English voices (US, India) are female. null = unknown.
  */
-export function voiceGender(v: Pick<SpeechSynthesisVoice, 'name'>): InterviewerGender | null {
+export function voiceGender(v: Pick<SpeechSynthesisVoice, 'name'>): InterviewerGender | 'male' | null {
   const name = (v.name || '').toLowerCase()
   if (/\bfemale\b/.test(name)) return 'female'
   if (/\bmale\b/.test(name)) return 'male'
@@ -112,9 +115,18 @@ export function pickVoiceFor<V extends VoiceLike>(voices: readonly V[], gender?:
   )
 }
 
+let lockedDeviceVoiceName: string | null = null
+
 function pickVoice(): SpeechSynthesisVoice | null {
   if (!isSpeechSynthesisSupported()) return null
-  return pickVoiceFor(window.speechSynthesis.getVoices(), activeInterviewerOrDefault().gender)
+  const voices = window.speechSynthesis.getVoices()
+  if (lockedDeviceVoiceName) {
+    const locked = voices.find((v) => v.name === lockedDeviceVoiceName)
+    if (locked) return locked
+  }
+  const chosen = pickVoiceFor(voices, activeInterviewerOrDefault().gender)
+  if (chosen?.name) lockedDeviceVoiceName = chosen.name
+  return chosen
 }
 
 /**
@@ -122,14 +134,145 @@ function pickVoice(): SpeechSynthesisVoice | null {
  * with that persona's voice for this session, and the device-voice fallback prefers the same gender.
  */
 export function applyInterviewerSession(sessionId: string | null, persona: InterviewerPersona | null): void {
+  lockedDeviceVoiceName = null
   setActiveInterviewer(persona)
   setNeuralVoiceSession(sessionId)
 }
 
 let speakGeneration = 0
 
+const WORD_PULSE_MS = 450
+const WORD_STALE_AFTER_END_MS = 700
+
+type DeviceBoundaryState = {
+  active: boolean
+  generation: number
+  hasBoundary: boolean
+  wordStartMs: number
+  wordEndMs: number
+  wide: number
+  round: number
+  openEmphasis: number
+}
+
+const deviceBoundary: DeviceBoundaryState = {
+  active: false,
+  generation: 0,
+  hasBoundary: false,
+  wordStartMs: 0,
+  wordEndMs: 0,
+  wide: 0,
+  round: 0,
+  openEmphasis: 0,
+}
+
+function resetDeviceBoundaryState(): void {
+  deviceBoundary.active = false
+  deviceBoundary.hasBoundary = false
+  deviceBoundary.wordStartMs = 0
+  deviceBoundary.wordEndMs = 0
+  deviceBoundary.wide = 0
+  deviceBoundary.round = 0
+  deviceBoundary.openEmphasis = 0
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return value <= 0 ? 0 : value >= 1 ? 1 : value
+}
+
+function extractWordAt(text: string, charIndex: number, charLength?: number): string {
+  if (!Number.isFinite(charIndex) || charIndex < 0 || charIndex >= text.length) return ''
+  if (typeof charLength === 'number' && charLength > 0) {
+    const slice = text.slice(charIndex, charIndex + charLength).trim()
+    if (slice) return slice.replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '')
+  }
+  let start = charIndex
+  while (start < text.length && /\s/.test(text[start])) start += 1
+  if (start >= text.length) return ''
+  let end = start
+  while (end < text.length && !/\s/.test(text[end])) end += 1
+  return text.slice(start, end).replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '')
+}
+
+function analyzeWordVowels(word: string): { wide: number; round: number; open: number } {
+  const clean = String(word ?? '')
+    .toLowerCase()
+    .replace(/[^a-z]/g, '')
+  if (!clean) return { wide: 0, round: 0, open: 0 }
+
+  // Ignore a silent trailing 'e' in multi-vowel words like "make", "home", "code" (keep "see", "me", "the").
+  const silentTrailingE =
+    clean.length >= 4 && clean.endsWith('e') && !clean.endsWith('ee') && /[aeiouy]/.test(clean.slice(0, -1))
+  const end = silentTrailingE ? clean.length - 1 : clean.length
+
+  let wideWeight = 0
+  let roundWeight = 0
+  let openWeight = 0
+
+  for (let i = 0; i < end; i += 1) {
+    const ch = clean[i]
+    if (ch === 'e' || ch === 'i') {
+      wideWeight += 1
+    } else if (ch === 'y') {
+      const initialGlide = i === 0 && end > 1 && /[aeiou]/.test(clean[1])
+      wideWeight += initialGlide ? 0.35 : 1
+    } else if (ch === 'o' || ch === 'u' || ch === 'w') {
+      roundWeight += 1
+    } else if (ch === 'a') {
+      openWeight += 1
+    }
+  }
+
+  const total = wideWeight + roundWeight + openWeight
+  if (total <= 0) return { wide: 0, round: 0, open: 0.45 }
+
+  const wideRaw = wideWeight / total
+  const roundRaw = roundWeight / total
+  const wide = clamp01(wideRaw * (1 - roundRaw * 0.75))
+  const round = clamp01(roundRaw * (1 - wideRaw * 0.75))
+  const open = clamp01(0.65 + 0.35 * (openWeight / total))
+  return { wide, round, open }
+}
+
+/**
+ * Classifies a spoken word's dominant lip shape (`wide` vs `round`) from its vowel/glide letters:
+ * `'e'|'i'|'y'` drives `wide`, `'o'|'u'|'w'` drives `round`, and `'a'` stays neutral/open.
+ */
+export function classifyWordViseme(word: string): { wide: number; round: number } {
+  const { wide, round } = analyzeWordVowels(word)
+  return { wide, round }
+}
+
+/**
+ * Real-time device-voice viseme metrics driven by `SpeechSynthesisUtterance.onboundary` word events.
+ * Returns `null` when idle, before the first boundary event arrives, or > 700ms after the word pulse ended
+ * so callers can seamlessly fall back to a rhythmic simulator on browsers without `onboundary`.
+ */
+export function deviceSpeechMetrics(nowMs: number = Date.now()): SpeechVisemeMetrics | null {
+  if (!deviceBoundary.active || !deviceBoundary.hasBoundary) return null
+  if (deviceBoundary.generation !== speakGeneration) return null
+  if (!Number.isFinite(nowMs)) return null
+  const elapsed = nowMs - deviceBoundary.wordStartMs
+  if (elapsed < 0) return null
+  if (nowMs - deviceBoundary.wordEndMs > WORD_STALE_AFTER_END_MS) return null
+  if (elapsed > WORD_PULSE_MS) {
+    return { rms: 0, open: 0, wide: 0, round: 0 }
+  }
+  const attack = elapsed < 40 ? 0.9 + 0.1 * (elapsed / 40) : 1
+  const decay = elapsed <= 40 ? 1 : Math.pow(Math.max(0, 1 - (elapsed - 40) / (WORD_PULSE_MS - 40)), 1.25)
+  const env = attack * decay
+  return {
+    rms: 0.16 * env * (0.75 + 0.25 * deviceBoundary.openEmphasis),
+    open: clamp01(deviceBoundary.openEmphasis * env),
+    wide: clamp01(deviceBoundary.wide * env),
+    round: clamp01(deviceBoundary.round * env),
+  }
+}
+
 export function cancelSpeech(): void {
   speakGeneration += 1
+  resetDeviceBoundaryState()
   cancelNeuralSpeech()
   if (!isSpeechSynthesisSupported()) return
   window.speechSynthesis.cancel()
@@ -173,7 +316,8 @@ export function speakTextInstant(text: string, options?: SpeakOptions): void {
     options?.onEnd?.()
     return
   }
-  if (isNeuralSpeechReady(prepared)) {
+  // Keep static acknowledgements & transitions in the same voice as interview questions.
+  if (isNeuralSpeechReady(prepared) || neuralVoicePath() === 'neural') {
     speakText(text, options)
     return
   }
@@ -229,6 +373,27 @@ const DEVICE_WORDS_PER_SEC = 2.5
 export const SPEECH_WATCHDOG_MARGIN_MS = 3_000
 /** If the device voice has not started by then (no voices installed, blocked audio), stop waiting for it. */
 export const SPEECH_START_TIMEOUT_MS = 3_000
+const DEVICE_CHUNK_MAX_CHARS = 180
+
+function splitDeviceSentences(text: string): string[] {
+  const clean = text.trim()
+  if (clean.length <= DEVICE_CHUNK_MAX_CHARS) return [clean]
+  const sentences = clean.split(/(?<=[.?!])\s+/).filter(Boolean)
+  const out: string[] = []
+  let current = ''
+  for (const s of sentences) {
+    if (!current) {
+      current = s
+    } else if (current.length + 1 + s.length <= DEVICE_CHUNK_MAX_CHARS) {
+      current = `${current} ${s}`
+    } else {
+      out.push(current)
+      current = s
+    }
+  }
+  if (current) out.push(current)
+  return out.length ? out : [clean]
+}
 
 /** How long `text` takes to say at `rate`, in ms (an estimate; used only as a safety net). */
 export function estimatedSpeechMs(text: string, rate = 1): number {
@@ -249,6 +414,9 @@ function speakWithDeviceVoice(prepared: string, options?: SpeakOptions): void {
   const generation = speakGeneration
   const synth = window.speechSynthesis
   synth.cancel()
+  resetDeviceBoundaryState()
+  deviceBoundary.active = true
+  deviceBoundary.generation = generation
 
   let settled = false
   let started = false
@@ -258,6 +426,9 @@ function speakWithDeviceVoice(prepared: string, options?: SpeakOptions): void {
     if (settled) return
     settled = true
     window.clearTimeout(watchdog)
+    if (deviceBoundary.generation === generation) {
+      resetDeviceBoundaryState()
+    }
     // Speech that was cancelled or replaced ends as "interrupted", like the browser's own error event.
     if (generation !== speakGeneration) kind = 'error'
     if (kind === 'error' && options?.onError) options.onError()
@@ -285,37 +456,80 @@ function speakWithDeviceVoice(prepared: string, options?: SpeakOptions): void {
       settle('error')
       return
     }
-    const utterance = new SpeechSynthesisUtterance(prepared)
+    const chunks = splitDeviceSentences(prepared)
     const voice = pickVoice()
-    if (voice) {
-      utterance.voice = voice
-      utterance.lang = voice.lang || INTERVIEW_VOICE.language
-    } else {
-      utterance.lang = INTERVIEW_VOICE.language
-    }
-    utterance.rate = rate
-    utterance.pitch = options?.pitch ?? INTERVIEW_VOICE.pitch
-    utterance.volume = 1
-    const speechBudgetMs = estimatedSpeechMs(prepared, rate) + SPEECH_WATCHDOG_MARGIN_MS
-    utterance.onstart = () => {
-      if (started || settled) return
-      started = true
-      arm(speechBudgetMs, endByWatchdog)
-      options?.onStart?.()
-    }
-    utterance.onend = () => settle('end')
-    utterance.onerror = () => settle('error')
-    arm(SPEECH_START_TIMEOUT_MS, () => {
-      if (started || settled) return
-      // Some voices speak without firing onstart: give them the rest of the estimated time, never cut them off.
-      if (synth.speaking) {
-        started = true
-        arm(Math.max(0, speechBudgetMs - SPEECH_START_TIMEOUT_MS), endByWatchdog)
-      } else {
-        endByWatchdog()
+    const totalBudgetMs = estimatedSpeechMs(prepared, rate) + SPEECH_WATCHDOG_MARGIN_MS
+    let chunkIndex = 0
+
+    const speakChunk = () => {
+      if (settled || generation !== speakGeneration) return
+      const chunkText = chunks[chunkIndex]
+      if (!chunkText) {
+        settle('end')
+        return
       }
-    })
-    synth.speak(utterance)
+      const utterance = new SpeechSynthesisUtterance(chunkText)
+      if (voice) {
+        utterance.voice = voice
+        utterance.lang = voice.lang || INTERVIEW_VOICE.language
+      } else {
+        utterance.lang = INTERVIEW_VOICE.language
+      }
+      utterance.rate = rate
+      utterance.pitch = options?.pitch ?? INTERVIEW_VOICE.pitch
+      utterance.volume = 1
+      const chunkBudgetMs = estimatedSpeechMs(chunkText, rate) + SPEECH_WATCHDOG_MARGIN_MS
+      utterance.onstart = () => {
+        if (settled) return
+        if (!started) {
+          started = true
+          options?.onStart?.()
+        }
+        arm(Math.max(chunkBudgetMs, totalBudgetMs), endByWatchdog)
+      }
+      utterance.onboundary = (event) => {
+        if (settled || generation !== speakGeneration) return
+        if (event?.name && event.name !== 'word') return
+        const word = extractWordAt(chunkText, event?.charIndex ?? -1, event?.charLength)
+        if (!word) return
+        const now = Date.now()
+        const profile = analyzeWordVowels(word)
+        deviceBoundary.active = true
+        deviceBoundary.generation = generation
+        deviceBoundary.hasBoundary = true
+        deviceBoundary.wordStartMs = now
+        deviceBoundary.wordEndMs = now + WORD_PULSE_MS
+        deviceBoundary.wide = profile.wide
+        deviceBoundary.round = profile.round
+        deviceBoundary.openEmphasis = profile.open
+        // Re-arm watchdog on active word progress so long questions are never cut off mid-sentence.
+        arm(chunkBudgetMs, endByWatchdog)
+      }
+      utterance.onend = () => {
+        if (settled || generation !== speakGeneration) return
+        chunkIndex += 1
+        if (chunkIndex < chunks.length) {
+          speakChunk()
+        } else {
+          settle('end')
+        }
+      }
+      utterance.onerror = () => settle('error')
+      if (chunkIndex === 0) {
+        arm(SPEECH_START_TIMEOUT_MS, () => {
+          if (started || settled) return
+          if (synth.speaking) {
+            started = true
+            arm(Math.max(0, totalBudgetMs - SPEECH_START_TIMEOUT_MS), endByWatchdog)
+          } else {
+            endByWatchdog()
+          }
+        })
+      }
+      synth.speak(utterance)
+    }
+
+    speakChunk()
   }
 
   if (synth.getVoices().length === 0) {
@@ -344,9 +558,11 @@ export function getSpeechRecognition(): SpeechRecognition | null {
   return Ctor ? new Ctor() : null
 }
 
-/** Mic constraints for interview — echo/noise reduction for clearer STT. */
+/** Mic constraints for interview — mono 16 kHz echo/noise reduction for clearer STT and voice isolation. */
 export function interviewAudioConstraints(): MediaTrackConstraints {
   return {
+    channelCount: 1,
+    sampleRate: { ideal: 16000 },
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,

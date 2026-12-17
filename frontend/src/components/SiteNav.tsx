@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { handleLoginNavigation, handleSignupNavigation } from '../lib/authSession'
 import { AnimatePresence, motion } from 'framer-motion'
+import { isAdminUser } from '../lib/adminAccess'
 import { accountDisplayName, getUser, isLoggedIn } from '../lib/store'
+import { AdminNotificationBell } from './AdminNotificationBell'
 import { CandidateNotificationBell } from './CandidateNotificationBell'
 import { EmployerNotificationBell } from './EmployerNotificationBell'
 import { openSignOutModal } from '../lib/signOutModal'
@@ -34,6 +36,10 @@ const EMPLOYER_NAV = [
   { to: '/employer/dashboard', label: 'Dashboard' },
   { to: '/employer/jobs', label: 'Jobs' },
   { to: '/employer/candidates', label: 'Candidates' },
+]
+
+const ADMIN_NAV = [
+  { to: '/admin', label: 'Admin Console' },
 ]
 
 type SiteNavProps = {
@@ -139,7 +145,9 @@ export function SiteNav({ variant = 'default', suppressSignOut = false }: SiteNa
     ? MARKETING_NAV
     : loggedIn
       ? user?.role === 'employer'
-        ? EMPLOYER_NAV
+        ? isAdminUser()
+          ? ADMIN_NAV
+          : EMPLOYER_NAV
         : JOBSEEKER_NAV
       : isLanding
         ? LANDING_NAV
@@ -173,9 +181,11 @@ export function SiteNav({ variant = 'default', suppressSignOut = false }: SiteNa
           size="md"
           to={
             loggedIn
-              ? user?.role === 'employer'
-                ? '/employer/dashboard'
-                : '/dashboard'
+              ? isAdminUser()
+                ? '/admin'
+                : user?.role === 'employer'
+                  ? '/employer/dashboard'
+                  : '/dashboard'
               : '/'
           }
           className={isHomeRoute ? styles.homeLogo : undefined}
@@ -223,7 +233,11 @@ export function SiteNav({ variant = 'default', suppressSignOut = false }: SiteNa
                 </Link>
               )}
               {user?.role === 'employer' ? (
-                <EmployerNotificationBell />
+                isAdminUser() ? (
+                  <AdminNotificationBell />
+                ) : (
+                  <EmployerNotificationBell />
+                )
               ) : (
                 <CandidateNotificationBell />
               )}
@@ -267,24 +281,45 @@ export function SiteNav({ variant = 'default', suppressSignOut = false }: SiteNa
                       </div>
                       <div className={styles.profileDropdownDivider} />
                       {user?.role === 'employer' ? (
-                        <>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className={styles.profileDropdownItem}
-                            onClick={() => goFromProfileMenu('/employer/jobs')}
-                          >
-                            Jobs &amp; openings
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className={styles.profileDropdownItem}
-                            onClick={() => goFromProfileMenu('/settings')}
-                          >
-                            Account settings
-                          </button>
-                        </>
+                        isAdminUser() ? (
+                          <>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className={styles.profileDropdownItem}
+                              onClick={() => goFromProfileMenu('/admin')}
+                            >
+                              Admin console
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className={styles.profileDropdownItem}
+                              onClick={() => goFromProfileMenu('/settings')}
+                            >
+                              Account settings
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className={styles.profileDropdownItem}
+                              onClick={() => goFromProfileMenu('/employer/jobs')}
+                            >
+                              Jobs &amp; openings
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className={styles.profileDropdownItem}
+                              onClick={() => goFromProfileMenu('/settings')}
+                            >
+                              Account settings
+                            </button>
+                          </>
+                        )
                       ) : (
                         <>
                           <button

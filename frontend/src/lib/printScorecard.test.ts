@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { planPdfPages, singlePageBox } from './printScorecard'
+import { fitSingleA4Box, paintCloneForPdf, planPdfPages, singlePageBox } from './printScorecard'
 
 const scorecardCssPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -277,6 +277,18 @@ describe('singlePageBox', () => {
   })
 })
 
+describe('fitSingleA4Box', () => {
+  it('scales any report capture onto a single standard A4 page (595.28 x 841.89 pt)', () => {
+    const box = fitSingleA4Box(1800, 2600)
+    expect(box.pageWidth).toBeCloseTo(595.28, 2)
+    expect(box.pageHeight).toBeCloseTo(841.89, 2)
+    expect(box.drawWidth).toBeLessThanOrEqual(595.28 - 48 + 0.01)
+    expect(box.drawHeight).toBeLessThanOrEqual(841.89 - 48 + 0.01)
+    expect(box.x).toBeGreaterThanOrEqual(24 - 0.01)
+    expect(box.y).toBeGreaterThanOrEqual(24 - 0.01)
+  })
+})
+
 describe('PDF export column layout', () => {
   it('keeps rowGridTwo and rowGridThree horizontal under [data-pdf-export]', () => {
     // The export stylesheet must not stack the two- and three-column sections.
@@ -289,5 +301,64 @@ describe('PDF export column layout', () => {
       rowGridTwo: [],
       rowGridThree: [],
     })
+  })
+
+  it('aligns score numerals and all badge/pill classes consistently under [data-pdf-export]', () => {
+    const css = readFileSync(scorecardCssPath, 'utf8')
+    const rules = parseCssRules(css)
+
+    const headline = declarationsFor(rules, 'scoreHeadline')
+    expect(propertyValues(headline, 'display')).toContain('flex')
+    expect(propertyValues(headline, 'align-items')).toContain('center')
+
+    const scoreOutOf = declarationsFor(rules, 'scoreOutOf')
+    expect(propertyValues(scoreOutOf, 'line-height')).toContain('1')
+    expect(propertyValues(scoreOutOf, 'display')).toContain('inline-flex')
+
+    const pillarScore = declarationsFor(rules, 'pillarScoreGroup')
+    expect(propertyValues(pillarScore, 'display')).toContain('inline-flex')
+    expect(propertyValues(pillarScore, 'align-items')).toContain('center')
+    expect(propertyValues(pillarScore, 'white-space')).toContain('nowrap')
+
+    for (const pill of [
+      'bandBadge',
+      'skillPill',
+      'rolePill',
+      'pillarTag',
+      'finalStatusPill',
+      'industryStatusBadge',
+      'scoreBadgeText',
+    ]) {
+      const decls = declarationsFor(rules, pill)
+      expect(propertyValues(decls, 'display')).toContain('inline-flex')
+      expect(propertyValues(decls, 'align-items')).toContain('center')
+      expect(propertyValues(decls, 'line-height')).toContain('1.2')
+    }
+  })
+
+  it('restores inline-block on img in paintCloneForPdf so html2canvas font baseline probe does not shift text down', () => {
+    const appended: Array<{ attrs: Record<string, string>; textContent: string }> = []
+    const doc = {
+      head: {
+        appendChild: (node: { attrs: Record<string, string>; textContent: string }) => {
+          appended.push(node)
+          return node
+        },
+      },
+      createElement: () => ({
+        attrs: {} as Record<string, string>,
+        textContent: '',
+        setAttribute(k: string, v: string) {
+          this.attrs[k] = v
+        },
+      }),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    } as unknown as Document
+
+    paintCloneForPdf(doc)
+    expect(appended).toHaveLength(1)
+    expect(appended[0]?.attrs['data-pdf-img-fix']).toBe('true')
+    expect(appended[0]?.textContent).toContain('img { display: inline-block !important; }')
   })
 })

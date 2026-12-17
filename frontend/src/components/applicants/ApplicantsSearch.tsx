@@ -547,34 +547,11 @@ export function ApplicantsSearch({
     [result.rows, commit],
   )
 
-  /* At 1024px and wider the drawer sits beside the list instead of over it: the list narrows (filters hidden, compact
-     rows) so the scores of the other applicants stay visible while one is open. */
   const rootRef = useRef<HTMLDivElement>(null)
-  const [pushPad, setPushPad] = useState(0)
-  useEffect(() => {
-    if (!activeId || typeof window.matchMedia !== 'function') {
-      setPushPad(0)
-      return
-    }
-    function measure() {
-      const root = rootRef.current
-      const panel = document.querySelector<HTMLElement>('[data-applicant-panel]')
-      if (!root || !panel || !window.matchMedia('(min-width: 1024px)').matches) return setPushPad(0)
-      const prev = root.style.paddingRight
-      root.style.paddingRight = ''
-      const overlap = root.getBoundingClientRect().right - panel.getBoundingClientRect().left
-      root.style.paddingRight = prev
-      setPushPad(overlap > 0 ? Math.ceil(overlap) + 16 : 0)
-    }
-    measure()
-    window.addEventListener('resize', measure)
-    return () => window.removeEventListener('resize', measure)
-  }, [activeId])
 
-  // Below 1024px the drawer covers the page, so the page behind it must not scroll.
+  // Full-screen profile view covers the page, so the page behind it must not scroll.
   useEffect(() => {
-    if (!activeId || typeof window.matchMedia !== 'function') return
-    if (!window.matchMedia('(max-width: 1023px)').matches) return
+    if (!activeId) return
     const prev = document.body.style.overflow
     document.body.style.overflow = 'hidden'
     return () => {
@@ -671,13 +648,19 @@ export function ApplicantsSearch({
     }
   }
 
-  const visibleSkills = result.facets.skills.filter((s) =>
-    skillQuery.trim() ? s.label.toLowerCase().includes(skillQuery.trim().toLowerCase()) : true,
-  )
+  const skillNeedles = skillQuery.split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)
+  const visibleSkills = result.facets.skills.filter((s) => {
+    if (!skillNeedles.length) return true
+    const lower = s.label.toLowerCase()
+    return skillNeedles.some((needle) => lower.includes(needle))
+  })
   const skillsShown = showAllSkills || skillQuery.trim() ? visibleSkills : visibleSkills.slice(0, 10)
-  const visibleRoles = result.facets.roles.filter((r) =>
-    roleQuery.trim() ? r.label.toLowerCase().includes(roleQuery.trim().toLowerCase()) : true,
-  )
+  const roleNeedles = roleQuery.split(/[\s,;]+/).map((r) => r.trim().toLowerCase()).filter(Boolean)
+  const visibleRoles = result.facets.roles.filter((r) => {
+    if (!roleNeedles.length) return true
+    const lower = r.label.toLowerCase()
+    return roleNeedles.some((needle) => lower.includes(needle))
+  })
   const rolesShown =
     showAllRoles || roleQuery.trim()
       ? visibleRoles
@@ -692,10 +675,14 @@ export function ApplicantsSearch({
   return (
     <div
       ref={rootRef}
-      className={`${styles.root} ${selected.size ? styles.rootWithBulk : ''} ${pushPad ? styles.rootWithPanel : ''}`}
-      style={pushPad ? { paddingRight: pushPad } : undefined}
+      className={`${styles.root} ${selected.size ? styles.rootWithBulk : ''}`}
     >
-      <form className={styles.searchCard} onSubmit={submitSearch} role="search" aria-label={`Search ${people}`}>
+      <form
+        className={`${styles.searchCard} ${mode === 'candidates' ? styles.searchCardPill : ''}`}
+        onSubmit={submitSearch}
+        role="search"
+        aria-label={`Search ${people}`}
+      >
         <div className={styles.searchGrid}>
           <label className={`${styles.field} ${styles.fieldKeywords}`}>
             <span className={styles.fieldLabel}>Keywords</span>
@@ -706,7 +693,7 @@ export function ApplicantsSearch({
                 type="search"
                 value={draft.keywords}
                 onChange={(e) => setDraft((d) => ({ ...d, keywords: e.target.value }))}
-                placeholder="Search skills, titles, companies or keywords"
+                placeholder="Search skills, names, roles or keywords (e.g. React, Python OR Go, NOT Java)"
                 autoComplete="off"
               />
             </span>
@@ -1108,7 +1095,11 @@ export function ApplicantsSearch({
               </div>
             </div>
           ) : showSkeleton ? (
-            <ul className={styles.tupleList} aria-hidden="true" data-testid="applicants-skeleton">
+            <ul
+              className={`${styles.tupleList} ${mode === 'candidates' ? styles.tupleGrid : ''}`}
+              aria-hidden="true"
+              data-testid="applicants-skeleton"
+            >
               {[0, 1, 2, 3, 4, 5].map((i) => (
                 <li key={i}>
                   <TupleSkeleton />
@@ -1178,7 +1169,7 @@ export function ApplicantsSearch({
               </div>
             </div>
           ) : (
-            <ul className={`${styles.tupleList} ${refreshing ? styles.stale : ''}`}>
+            <ul className={`${styles.tupleList} ${mode === 'candidates' ? styles.tupleGrid : ''} ${refreshing ? styles.stale : ''}`}>
               {pageRows.map((row) => (
                 <li key={row.applicant.id}>
                   <ApplicantTuple
@@ -1271,6 +1262,7 @@ export function ApplicantsSearch({
 
       {inviteFor ? (
         <InviteApplicantDialog
+          applicantId={inviteFor.applicant.id}
           candidateName={inviteFor.applicant.candidateName}
           busy={busy[inviteFor.applicant.id] === 'invite'}
           onSubmit={(choice) => void submitInvite(choice)}

@@ -1,33 +1,59 @@
 from __future__ import annotations
 
-from app.db.finders import find_user, find_user_by_phone as find_user_by_phone_in_db
 import asyncio
 import logging
 import re
 import secrets
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+import app.auth_passwords as auth_passwords
+from app.admin_account import is_admin_email
 from app.auth_passwords import hash_password, verify_password
+from app.auth_phone import is_valid_phone_input, normalize_phone
 from app.auth_register import UniqueAccountError, register_account
 from app.auth_roles import login_role_mismatch_message, validate_employer_signup
-from app.auth_phone import is_valid_phone_input, normalize_phone
 from app.db import db_pool
+from app.db.atomic import mutate_profile
+from app.db.finders import find_user
+from app.db.finders import find_user_by_phone as find_user_by_phone_in_db
 from app.db.talent_index import upsert_candidate_talent
 from app.node_config import config, is_prod_like
 from app.proctoring.strip_proctoring import strip_interview_result_for_candidate
 from app.server import background, runtime
-from app.server.session_cookie import clear_session_cookie, read_session_token, session_json
-from app.services import audit, login_guard, password_reset as pw_reset
+from app.server.session_cookie import (
+    assert_cookie_origin,
+    clear_session_cookie,
+    read_session_token,
+    session_json,
+)
+from app.services import audit, login_guard
+from app.services import password_reset as pw_reset
 from app.services.candidate_name import apply_resume_name, is_candidate_account
-from app.services.interview_question_model import apply_question_model
 from app.services.interview_invites import public_app_origin, trusted_request_origin
+from app.services.interview_question_model import apply_question_model
 from app.services.mail_service import send_mail, smtp_configured
 
 router = APIRouter()
 logger = logging.getLogger("hireright.auth")
+
+
+async def _hash_password(password: str) -> str:
+    """Hash password using async scrypt helper when available, otherwise via thread pool."""
+    fn = getattr(auth_passwords, "hash_password_async", None)
+    if callable(fn):
+        return await fn(password)
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def _verify_password(password: str, stored: str) -> bool:
+    """Verify password using async scrypt helper when available, otherwise via thread pool."""
+    fn = getattr(auth_passwords, "verify_password_async", None)
+    if callable(fn):
+        return await fn(password, stored)
+    return await asyncio.to_thread(verify_password, password, stored)
 
 
 @router.post("/signup", status_code=201)
@@ -78,9 +104,9 @@ async def signup(request: Request, body: dict) -> JSONResponse:
     employer_err = validate_employer_signup(role, company_name)
     if employer_err:
         raise HTTPException(status_code=400, detail=employer_err)
-    created_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    created_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     # scrypt is deliberately slow (tens of ms of CPU): never run it on the event loop thread.
-    password_hash = await asyncio.to_thread(hash_password, password)
+    password_hash = await _hash_password(password)
     try:
         registered = await asyncio.to_thread(
             register_account,
@@ -163,7 +189,7 @@ async def login(request: Request, body: dict) -> JSONResponse:
     if (
         not user
         or user.get("status") != "active"
-        or not await asyncio.to_thread(verify_password, password, user.get("passwordHash") or "")
+        or not await _verify_password(password, user.get("passwordHash") or "")
     ):
         audit.fire(audit.LOGIN_FAILED, meta={"ip": ip, "email_fp": audit.email_fingerprint(email)})
         if email:
@@ -177,7 +203,7 @@ async def login(request: Request, body: dict) -> JSONResponse:
     if role_err:
         raise HTTPException(status_code=403, detail=role_err)
     if not str(user.get("passwordHash") or "").startswith("scrypt$"):
-        user["passwordHash"] = await asyncio.to_thread(hash_password, password)
+        user["passwordHash"] = await _hash_password(password)
         await runtime.save_db(db)
     token = secrets.token_hex(16)
     await runtime.register_session(token, email)
@@ -201,6 +227,8 @@ async def login(request: Request, body: dict) -> JSONResponse:
                 "companyName": user.get("companyName"),
                 "phone": user.get("phone"),
                 "primaryOrganizationId": user.get("primaryOrganizationId"),
+                "isAdmin": is_admin_email(user["email"]),
+                "mustChangePassword": bool(user.get("mustChangePassword")),
             },
         },
         token,
@@ -277,7 +305,8 @@ async def reset_password(request: Request, body: dict) -> dict:
     user = await asyncio.to_thread(find_user, db, email=email)
     if not user or user.get("status") != "active":
         raise HTTPException(status_code=400, detail="This reset link is invalid or has expired. Request a new one.")
-    user["passwordHash"] = await asyncio.to_thread(hash_password, password)  # scrypt (~60 ms): off the event loop
+    user["passwordHash"] = await _hash_password(password)  # scrypt (~60 ms): off the event loop
+    user["mustChangePassword"] = False
     await runtime.save_db(db)
     runtime.forget_sessions(email=email)
     await asyncio.to_thread(pw_reset.revoke_all_sessions, config.database_url, email)
@@ -287,27 +316,34 @@ async def reset_password(request: Request, body: dict) -> dict:
 
 @router.post("/password/change")
 async def change_password(request: Request, body: dict) -> JSONResponse:
-    """Signed-in password change (Settings > Email & password). Needs the current password; signs out every other
-    session and returns a fresh token for this one."""
+    """Signed-in password change (Settings > Email & password, or forced first-login password setup).
+    Needs the current password for voluntary changes; first-login forced change (mustChangePassword=True) only
+    requires the new password."""
     email = await runtime.require_auth_email(request)
     if not runtime.rate_limit(f"pwchange:{email}", 10, 15 * 60_000, strict=True):
         raise HTTPException(status_code=429, detail="Too many attempts. Try again in a few minutes.")
     current = str(body.get("currentPassword") or "")
     new_password = str(body.get("newPassword") or "")
-    if not current:
-        raise HTTPException(status_code=400, detail="Enter your current password.")
     password_error = pw_reset.validate_new_password(new_password)
     if password_error:
         raise HTTPException(status_code=400, detail=password_error)
-    if new_password == current:
-        raise HTTPException(status_code=400, detail="Choose a password different from your current one.")
     db = runtime.load_db()
     user = await asyncio.to_thread(find_user, db, email=email)
     if not user or user.get("status") != "active":
         raise HTTPException(status_code=401, detail="Unauthorized")
-    if len(current) > 1024 or not await asyncio.to_thread(verify_password, current, user.get("passwordHash") or ""):
-        raise HTTPException(status_code=400, detail="Current password is incorrect.")
-    user["passwordHash"] = await asyncio.to_thread(hash_password, new_password)
+    forced_first_login = bool(user.get("mustChangePassword"))
+    if forced_first_login and not current:
+        if len(new_password) <= 1024 and await _verify_password(new_password, user.get("passwordHash") or ""):
+            raise HTTPException(status_code=400, detail="Choose a password different from your temporary one.")
+    else:
+        if not current:
+            raise HTTPException(status_code=400, detail="Enter your current password.")
+        if new_password == current:
+            raise HTTPException(status_code=400, detail="Choose a password different from your current one.")
+        if len(current) > 1024 or not await _verify_password(current, user.get("passwordHash") or ""):
+            raise HTTPException(status_code=400, detail="Current password is incorrect.")
+    user["passwordHash"] = await _hash_password(new_password)
+    user["mustChangePassword"] = False
     await runtime.save_db(db)
     runtime.forget_sessions(email=email)
     if config.database_url:
@@ -323,7 +359,9 @@ async def change_password(request: Request, body: dict) -> JSONResponse:
 
 @router.post("/logout")
 async def logout(request: Request) -> JSONResponse:
-    token, _source = read_session_token(request)
+    token, source = read_session_token(request)
+    if source == "cookie":
+        assert_cookie_origin(request)
     if token:
         await runtime.logout_token(token)
     response = JSONResponse({"ok": True})
@@ -333,7 +371,10 @@ async def logout(request: Request) -> JSONResponse:
 
 def _me_payload(email: str, lite: bool) -> dict:
     """Blocking: every lookup is a database round trip, so this runs in a worker thread (never on the event loop)."""
+    from app.db.finders import prime_user_and_tenant
+
     db = runtime.load_db()
+    prime_user_and_tenant(db, email)
     user = find_user(db, email=email)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
@@ -348,6 +389,8 @@ def _me_payload(email: str, lite: bool) -> dict:
             "companyName": user.get("companyName"),
             "phone": user.get("phone"),
             "primaryOrganizationId": user.get("primaryOrganizationId"),
+            "isAdmin": is_admin_email(user["email"]),
+            "mustChangePassword": bool(user.get("mustChangePassword")),
         },
         "organization": tenant.get("organization"),
         "subscription": tenant.get("subscription"),
@@ -365,10 +408,30 @@ def _me_payload(email: str, lite: bool) -> dict:
         # Session check: account, organization and plan only. The profile (with the full resume), interview and
         # applications are left out (not null) and skip their queries; the full form is unchanged.
         return {**base, "lite": True}
+    profile = (db.get("profiles") or {}).get(email)
+    interview = strip_interview_result_for_candidate((db.get("interviews") or {}).get(email))
+    has_started_interview = bool(interview) or bool(isinstance(profile, dict) and profile.get("hasStartedInterview"))
+    has_booked_interview = bool(
+        isinstance(profile, dict) and str(profile.get("interviewNotes") or "").startswith("Scheduled:")
+    )
+    if not has_started_interview:
+        try:
+            completed_steps = int(profile.get("completedSteps") or 0) if isinstance(profile, dict) else 0
+        except (TypeError, ValueError):
+            completed_steps = 0
+        if not isinstance(profile, dict) or completed_steps < 5:
+            from app.db.finders import sessions_for_email
+
+            for s in sessions_for_email(db, email):
+                if str(s.get("status") or "") in ("active", "completed"):
+                    has_started_interview = True
+                    break
     return {
         **base,
-        "profile": (db.get("profiles") or {}).get(email),
-        "interview": strip_interview_result_for_candidate((db.get("interviews") or {}).get(email)),
+        "profile": profile,
+        "interview": interview,
+        "hasStartedInterview": has_started_interview,
+        "hasBookedInterview": has_booked_interview,
         "applications": (db.get("applications") or {}).get(email) or [],
     }
 
@@ -438,32 +501,33 @@ async def put_profile(request: Request, body: dict) -> dict:
     patch = sanitize_profile_patch(body)
     db = runtime.load_db()
 
-    def _merge() -> dict:
-        prev = dict((db.get("profiles") or {}).get(email) or {})
+    def _mutate(current: dict, account: dict | None) -> tuple[bool, dict, dict | None]:
+        prev = dict(current)
         prev.update(patch)  # server-owned fields (resume storage key, ...) keep their stored values
-        account = find_user(db, email=email)
         if is_candidate_account(account):
             # The candidate's name always comes from the resume (a contradicting name in the patch is dropped).
             prev = apply_resume_name(prev, (account or {}).get("name") or "")
         prev = apply_question_model(prev)
-        prev["updatedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        db.setdefault("profiles", {})[email] = prev
-        return prev
+        prev["updatedAt"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        return True, prev, account
 
-    await asyncio.to_thread(_merge)
-    await runtime.save_db(db)
-    account = await asyncio.to_thread(find_user, db, email=email)
+    res = await mutate_profile(db, email, _mutate)
+    updated_profile = res.record or {}
+    account = res.value
+    if not runtime._uses_unit_of_work():
+        await runtime.save_db(db)
     if account and config.database_url:
         try:
+            interview = await asyncio.to_thread(lambda: (db.get("interviews") or {}).get(email))
             await upsert_candidate_talent(
                 config.database_url,
                 account,
-                db["profiles"][email],
-                (db.get("interviews") or {}).get(email),
+                updated_profile,
+                interview,
             )
         except Exception:
-            pass
-    return {"profile": db["profiles"][email]}
+            logger.warning("Failed to sync candidate talent index on profile update", exc_info=True)
+    return {"profile": updated_profile}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -498,7 +562,7 @@ async def send_email_verification(request: Request) -> dict:
         link = f"{public_app_origin(trusted_request_origin(request))}/verify-email?token={token}"
     except RuntimeError:
         logger.error("Email verification requested but PUBLIC_APP_URL is not set; email not sent.")
-        raise HTTPException(status_code=503, detail="Email verification is unavailable right now.")
+        raise HTTPException(status_code=503, detail="Email verification is unavailable right now.") from None
     db = runtime.load_db()
     user = await asyncio.to_thread(find_user, db, email=email)
     subject, html, text = ev.verification_email(str((user or {}).get("name") or ""), link)

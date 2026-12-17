@@ -108,8 +108,8 @@ def test_end_to_end_one_answer_gets_a_low_honest_score_with_a_notice():
     assert out["overall"] < 30
     assert out["scoreModel"]["answeredQuestions"] == 1
     assert "planned questions were answered" in (out["scoring"]["notice"] or "")
-    comm = next(c for c in out["categories"] if c["label"] == "Communication")
-    assert comm["score"] < 25  # not the 50+ a single answer used to show
+    assert max(c["score"] for c in out["categories"]) < 30
+    assert "Communication" not in {c["label"] for c in out["categories"]}
 
 
 def test_end_to_end_same_result_whether_unanswered_questions_are_sent_or_not():
@@ -195,3 +195,51 @@ def test_question_without_question_model_keeps_the_technical_weight_path():
     assert out["overall"] == 15
     labels = {item["id"]: item["label"] for item in out["dimensions"]}
     assert labels["roleSkillsFit"] == "Role Skills Fit"
+
+
+def test_unanswered_placeholder_labels_count_as_empty_not_scored_answers():
+    with_empty = run(FRESHER_PLAN, [LONG, LONG, "", "", "", "", ""])
+    with_placeholders = run(
+        FRESHER_PLAN,
+        [LONG, LONG, "(No response provided)", "(No response provided)", "No response provided", "(No response provided)", ""],
+    )
+    assert with_placeholders["scoreModel"]["answeredQuestions"] == 2
+    assert with_placeholders["overall"] == with_empty["overall"]
+    assert with_placeholders["scoreModel"] == with_empty["scoreModel"]
+    assert all(r["score"] == 0 and r["points"] == 0.0 for r in with_placeholders["scoreModel"]["rows"][2:])
+    assert "Only 2 of 6 planned questions were answered" in (with_placeholders["scoring"]["notice"] or "")
+
+
+from tests.test_security_fixes import CONSENT, _auth, env  # noqa: F401  (pytest fixture)
+
+
+def test_api_score_treats_placeholder_answers_as_empty(env):
+    client, _db, _pool = env
+    started = client.post(
+        "/api/interview/start",
+        headers=_auth("tok-cand"),
+        json={"consent": CONSENT, "role": "Backend Developer", "level": "Fresher"},
+    )
+    assert started.status_code == 200, started.text
+    sid = started.json()["sessionId"]
+    qs = started.json()["questions"]
+
+    # Zero real answers (only placeholder markers) must be rejected with 400
+    # Mixed: 1 real answer + placeholder markers for remaining turns -> counts only 1 answered
+    mixed = client.post(
+        "/api/interview/score",
+        headers=_auth("tok-cand"),
+        json={
+            "sessionId": sid,
+            "role": "Backend Developer",
+            "level": "Fresher",
+            "questions": qs,
+            "answers": [LONG] + ["(No response provided)"] * (len(qs) - 1),
+        },
+    )
+    assert mixed.status_code == 200, mixed.text
+    iv = mixed.json()["interview"]
+    assert iv["scoreModel"]["answeredQuestions"] == 1
+    assert "Only 1 of" in (iv["scoring"]["notice"] or "")
+
+

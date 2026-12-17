@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import { SiteNav } from '../components/SiteNav'
@@ -12,9 +12,18 @@ import {
   getProfile,
   getUser,
   isLoggedIn,
+  saveProfile,
   type EmployerJob,
 } from '../lib/store'
-import { parseResumeFile } from '../lib/resumeParser'
+import { initialFormData } from '../data/wizard'
+import { legacyCompletedAfterUiStep } from '../lib/onboardingProgress'
+import { hasValidResumeForInterview, MIN_RESUME_TEXT_CHARS } from '../lib/interviewReadiness'
+import {
+  parseResumeFile,
+  resumeExtractToProfilePatch,
+  type ResumeExtract,
+} from '../lib/resumeParser'
+import { syncProfileToApi } from '../lib/apiSession'
 import { HrIcon } from '../components/HrIcon'
 import { isJobClosedError, resolvePublicJob } from '../lib/resolvePublicJob'
 import { vendorJobToEmployerJob } from '../lib/employerCandidateUtils'
@@ -75,6 +84,8 @@ export function CandidateApplyPage() {
   const profileResumeName = savedProfile?.resumeText?.trim() ? savedProfile?.resumeName || 'Your profile résumé' : ''
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const lastExtractRef = useRef<ResumeExtract | null>(null)
+  const applySectionRef = useRef<HTMLDivElement | null>(null)
   const [applyConsent, setApplyConsent] = useState(false)
   const [atsSummary, setAtsSummary] = useState<{
     atsScore: number
@@ -153,13 +164,44 @@ export function CandidateApplyPage() {
     setResumeFile(file)
     try {
       const extracted = await parseResumeFile(file)
+      lastExtractRef.current = extracted
       setResumeText(extracted.resumeText || extracted.whoAreYou || `Resume: ${file.name}`)
       // The candidate's name comes from the resume they upload.
       if (extracted.fullName) {
         setName(extracted.fullName)
       }
     } catch {
+      lastExtractRef.current = null
       setResumeText(`Resume file: ${file.name}`)
+    }
+  }
+
+  function persistApplyResumeToProfile(submittedResumeText: string, submittedResumeName: string, syncRemote: boolean) {
+    const cleanText = submittedResumeText.trim()
+    if (!signedInCandidate || cleanText.length < MIN_RESUME_TEXT_CHARS) return
+    const existing = getProfile()
+    if (existing && hasValidResumeForInterview(existing) && !resumeFile) return
+
+    const extractPatch = lastExtractRef.current ? resumeExtractToProfilePatch(lastExtractRef.current) : {}
+    const merged = saveProfile(
+      {
+        ...initialFormData,
+        ...(existing || {}),
+        ...extractPatch,
+        resumeFile,
+        resumeName: submittedResumeName || existing?.resumeName || 'Candidate_Resume.pdf',
+        resumeText: cleanText,
+        currentRole: existing?.currentRole || extractPatch.currentRole || job?.roleTrack || job?.title || '',
+        totalExperience:
+          existing?.totalExperience ||
+          extractPatch.totalExperience ||
+          experience.trim() ||
+          initialFormData.totalExperience,
+      },
+      Math.max(existing?.completedSteps ?? 0, legacyCompletedAfterUiStep(1)),
+    )
+    if (syncRemote) {
+      void syncProfileToApi(merged)
     }
   }
 
@@ -228,30 +270,46 @@ export function CandidateApplyPage() {
           companySlug || job.companySlug,
         )
 
-        setAtsSummary({
-          atsScore: applied.ats.atsScore,
-          jdMatchScore: applied.ats.jdMatchScore,
-          matchedSkills: applied.ats.matchedSkills || [],
-          missingSkills: applied.ats.missingSkills || [],
-          summary: applied.ats.summary,
-        })
+        const ats = applied.ats
+        if (ats) {
+          setAtsSummary({
+            atsScore: ats.atsScore,
+            jdMatchScore: ats.jdMatchScore,
+            matchedSkills: ats.matchedSkills || [],
+            missingSkills: ats.missingSkills || [],
+            summary: ats.summary,
+          })
+        }
 
         writeTargetJob({
-            title: job.title,
-            company: job.company,
-            role: job.roleTrack,
-            level: job.experienceLevel,
-            jd: job.jobDescription,
-            jobId: applied.job.id,
-            applicationId: applied.applicationId,
-            organizationId: applied.organizationId,
-            primarySkills: applied.ats.primarySkills || job.requiredSkills,
-            atsScore: applied.ats.atsScore,
-            jdMatchScore: applied.ats.jdMatchScore,
-          })
+          title: job.title,
+          company: job.company,
+          role: job.roleTrack,
+          level: job.experienceLevel,
+          jd: job.jobDescription,
+          jobId: applied.job.id,
+          applicationId: applied.applicationId,
+          organizationId: applied.organizationId,
+          primarySkills: ats?.primarySkills || job.requiredSkills,
+          atsScore: ats?.atsScore,
+          jdMatchScore: ats?.jdMatchScore,
+        })
+        persistApplyResumeToProfile(
+          resumeText.trim(),
+          resumeFile ? resumeFile.name : profileResumeName || 'Candidate_Resume.pdf',
+          true,
+        )
+        if (applied.alreadyApplied || !ats) {
+          navigate('/interview')
+        }
         return
       }
 
+      persistApplyResumeToProfile(
+        resumeText.trim(),
+        resumeFile ? resumeFile.name : profileResumeName || 'Candidate_Resume.pdf',
+        false,
+      )
       writeTargetJob({
           title: job.title,
           company: job.company,
@@ -333,6 +391,23 @@ export function CandidateApplyPage() {
     )
   }
 
+  function handleHeaderApply() {
+    if (atsSummary) {
+      navigate('/interview')
+      return
+    }
+    const target = applySectionRef.current
+    if (!target) return
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+    target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' })
+    window.setTimeout(() => {
+      const focusable = target.querySelector<HTMLElement>(
+        signedInCandidate ? '#apply-phone, #apply-name' : 'button, a[href]',
+      )
+      focusable?.focus({ preventScroll: true })
+    }, reduced ? 0 : 280)
+  }
+
   return (
     <div className={styles.page}>
       <ApplyNav />
@@ -344,15 +419,23 @@ export function CandidateApplyPage() {
       >
         <section className={styles.card} aria-labelledby="apply-job-title">
           <header className={styles.jobHeader}>
-            <h1 id="apply-job-title" className={styles.title}>
-              {job.title}
-            </h1>
-            <p className={styles.company}>
-              <HrIcon name="building" size={16} />
-              <span>
-                {job.company} · Private job invitation
-              </span>
-            </p>
+            <div className={styles.jobHeaderMain}>
+              <h1 id="apply-job-title" className={styles.title}>
+                {job.title}
+              </h1>
+              <p className={styles.company}>
+                <HrIcon name="building" size={16} />
+                <span>
+                  {job.company} · Private job invitation
+                </span>
+              </p>
+            </div>
+            <div className={styles.jobHeaderAction}>
+              <button type="button" className={`${styles.primaryBtn} ${styles.applyHeaderBtn}`} onClick={handleHeaderApply}>
+                {atsSummary ? 'Continue to AI interview' : 'Apply now'}
+                <HrIcon name="arrow-right" size={16} />
+              </button>
+            </div>
           </header>
 
           <dl className={styles.facts}>
@@ -397,7 +480,8 @@ export function CandidateApplyPage() {
           )}
         </section>
 
-        {atsSummary ? (
+        <div id="apply-action-section" ref={applySectionRef} className={styles.applySectionAnchor}>
+          {atsSummary ? (
           <section className={styles.card} aria-labelledby="apply-result-title">
             <div className={styles.resultHeader}>
               <span className={styles.resultIcon} aria-hidden="true">
@@ -474,7 +558,7 @@ export function CandidateApplyPage() {
               Sign in to apply
             </h2>
             <p className={styles.sectionSub}>
-              Your application, resume and HireRighttt interview stay together in your candidate account. New
+              Your application, resume and FynTalent interview stay together in your candidate account. New
               here? Create a free account; after a short profile setup your application is sent automatically.
             </p>
             <div className={styles.actions}>
@@ -608,7 +692,7 @@ export function CandidateApplyPage() {
                   required
                 />
                 <span>
-                  I consent to HireRighttt sharing my name, contact details, and resume with the employer for this
+                  I consent to FynTalent sharing my name, contact details, and resume with the employer for this
                   job, and processing my data as described in the <Link to="/privacy">Privacy Policy</Link>.
                 </span>
               </label>
@@ -638,6 +722,7 @@ export function CandidateApplyPage() {
             </form>
           </section>
         )}
+        </div>
       </motion.main>
       <ApplyFooter />
     </div>

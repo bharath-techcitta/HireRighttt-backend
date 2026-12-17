@@ -565,15 +565,15 @@ def test_self_booked_interview_can_be_rescheduled(client, world, monkeypatch):
     """Candidate books a slot (mail mocked, never sent) -> reschedule rules incl. offset-less times."""
     from datetime import datetime, timedelta, timezone
 
-    from app.dispatch import route_extensions, schedule_routes
+    from app.routes import interview_routes, schedule_routes
 
     sent: list[str] = []
 
     async def fake_send_mail(*, to, subject, html, text=None):
         sent.append(to)
 
-    monkeypatch.setattr(route_extensions, "smtp_configured", lambda: True)
-    monkeypatch.setattr(route_extensions, "send_mail", fake_send_mail)
+    monkeypatch.setattr(interview_routes, "smtp_configured", lambda: True)
+    monkeypatch.setattr(interview_routes, "send_mail", fake_send_mail)
     monkeypatch.setattr(schedule_routes, "smtp_configured", lambda: False)
     cand, other = world["cand"], _signup(client)
     when = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
@@ -605,13 +605,13 @@ def test_slot_booking_is_saved_when_email_is_not_configured(client, world, monke
     onboarding step 2 and no booking / reminder / reschedule link existed. The booking must not depend on email."""
     from datetime import datetime, timedelta, timezone
 
-    from app.dispatch import route_extensions
+    from app.routes import interview_routes
 
     async def must_not_send(**_kw):
         raise AssertionError("no email may be sent when mail is not configured")
 
-    monkeypatch.setattr(route_extensions, "smtp_configured", lambda: False)
-    monkeypatch.setattr(route_extensions, "send_mail", must_not_send)
+    monkeypatch.setattr(interview_routes, "smtp_configured", lambda: False)
+    monkeypatch.setattr(interview_routes, "send_mail", must_not_send)
     cand = world["cand"]
     when = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
     res = client.post("/api/interview/confirmation-email", json={"scheduledStart": when.isoformat(), "durationMinutes": 20},
@@ -697,7 +697,8 @@ def _finish(client, cand, start_json):
 
 def test_retake_payment_flow(client, fake_llm, fake_razorpay):
     cand, other = _signup(client), _signup(client)
-    client.put("/api/profile", json={"resumeText": RESUME, "currentRole": "Backend Engineer", "totalExperience": "3 – 5 Years"},
+    client.put("/api/profile", json={"resumeText": RESUME, "currentRole": "Backend Engineer", "totalExperience": "3 – 5 Years",
+                                     "completedSteps": 5},
                headers=cand["h"])
     st = client.get("/api/payments/retake/status", headers=cand["h"]).json()
     assert st["freeInterviewAvailable"] is True and st["paymentsConfigured"] is True
@@ -755,7 +756,7 @@ def test_retake_payment_flow(client, fake_llm, fake_razorpay):
 
 def test_job_interviews_stay_free_after_the_free_career_interview(client, world, fake_llm):
     cand = world["cand"]
-    client.put("/api/profile", json={"resumeText": RESUME}, headers=cand["h"])
+    client.put("/api/profile", json={"resumeText": RESUME, "completedSteps": 5}, headers=cand["h"])
     first = _career_start(client, cand)
     assert first.status_code == 200
     _finish(client, cand, first.json())
@@ -764,7 +765,7 @@ def test_job_interviews_stay_free_after_the_free_career_interview(client, world,
     assert job_start.status_code == 200, job_start.text
     # A bare public jobId (without the candidate's own application) is not a free job interview.
     other = _signup(client)
-    client.put("/api/profile", json={"resumeText": RESUME}, headers=other["h"])
+    client.put("/api/profile", json={"resumeText": RESUME, "completedSteps": 5}, headers=other["h"])
     _finish(client, other, _career_start(client, other).json())
     sneaky = client.post("/api/interview/start", json={"jobId": world["job"]["id"], "consent": CONSENT}, headers=other["h"])
     assert sneaky.status_code in (402, 403, 404), sneaky.text

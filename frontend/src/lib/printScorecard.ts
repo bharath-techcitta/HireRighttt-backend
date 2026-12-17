@@ -1,5 +1,5 @@
 const REPORT_ID = 'career-intelligence-dashboard'
-const CAPTURE_WIDTH = 900
+const CAPTURE_WIDTH = 1080
 
 const A4_WIDTH = 595.28
 const A4_HEIGHT = 841.89
@@ -9,40 +9,7 @@ const CONTENT_HEIGHT = A4_HEIGHT - PAGE_MARGIN * 2
 
 function safeFileName(name: string): string {
   const base = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-  return `${base || 'hireright'}-career-report.pdf`
-}
-
-type StyleBackup = { el: HTMLElement; overflow: string; maxHeight: string; height: string }
-
-function unlockScrollAncestors(root: HTMLElement): () => void {
-  const backups: StyleBackup[] = []
-  let el: HTMLElement | null = root
-  while (el && el !== document.documentElement) {
-    backups.push({
-      el,
-      overflow: el.style.overflow,
-      maxHeight: el.style.maxHeight,
-      height: el.style.height,
-    })
-    el.style.overflow = 'visible'
-    el.style.maxHeight = 'none'
-    if (el.tagName === 'BODY') {
-      el.style.height = 'auto'
-    }
-    el = el.parentElement
-  }
-  document.documentElement.style.overflow = 'visible'
-  document.body.style.overflow = 'visible'
-
-  return () => {
-    for (const b of backups) {
-      b.el.style.overflow = b.overflow
-      b.el.style.maxHeight = b.maxHeight
-      b.el.style.height = b.height
-    }
-    document.documentElement.style.overflow = ''
-    document.body.style.overflow = ''
-  }
+  return `${base || 'fyntalent'}-career-report.pdf`
 }
 
 async function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
@@ -92,8 +59,16 @@ export function planPdfPages(blockHeightsPx: number[], pageContentPx: number): n
   return pages
 }
 
-/** html2canvas cannot paint gradient-clipped text or currentColor strokes, so the logo and icons vanish. */
-function paintCloneForPdf(doc: Document): void {
+/** html2canvas cannot paint gradient-clipped text or currentColor strokes/fills, so the logo and icons vanish. */
+export function paintCloneForPdf(doc: Document): void {
+  // Global `img { display: block }` (index.css) breaks html2canvas's inline <img> baseline probe,
+  // shifting all rendered text downward by ~4px. Restore inline-block inside the cloned document.
+  if (!doc.querySelector('[data-pdf-img-fix]')) {
+    const style = doc.createElement('style')
+    style.setAttribute('data-pdf-img-fix', 'true')
+    style.textContent = 'img { display: inline-block !important; }'
+    ;(doc.head || doc.documentElement).appendChild(style)
+  }
   doc.querySelectorAll('.hr-logo__right').forEach((node) => {
     if (!(node instanceof HTMLElement)) return
     node.style.background = 'none'
@@ -107,16 +82,31 @@ function paintCloneForPdf(doc: Document): void {
     node.style.color = '#141638'
   })
   doc.querySelectorAll('svg').forEach((svg) => {
-    const color = doc.defaultView?.getComputedStyle(svg).color
+    const computed = doc.defaultView?.getComputedStyle(svg)
+    const color = computed?.color
     const stroke = color && color !== 'transparent' ? color : '#141638'
     if (svg.getAttribute('stroke') === 'currentColor') svg.setAttribute('stroke', stroke)
+    if (svg.getAttribute('fill') === 'currentColor') svg.setAttribute('fill', stroke)
     svg.querySelectorAll('[stroke="currentColor"]').forEach((node) => {
       node.setAttribute('stroke', stroke)
     })
+    svg.querySelectorAll('[fill="currentColor"]').forEach((node) => {
+      node.setAttribute('fill', stroke)
+    })
+    if (computed) {
+      const w = parseFloat(computed.width)
+      const h = parseFloat(computed.height)
+      if (!svg.getAttribute('width') && Number.isFinite(w) && w > 0) {
+        svg.setAttribute('width', String(Math.round(w)))
+      }
+      if (!svg.getAttribute('height') && Number.isFinite(h) && h > 0) {
+        svg.setAttribute('height', String(Math.round(h)))
+      }
+    }
   })
 }
 
-function applyCaptureStyles(cloned: HTMLElement, captureWidth: number): void {
+export function applyCaptureStyles(cloned: HTMLElement, captureWidth: number): void {
   cloned.setAttribute('data-pdf-export', 'true')
   cloned.style.overflow = 'visible'
   cloned.style.maxHeight = 'none'
@@ -129,6 +119,10 @@ function applyCaptureStyles(cloned: HTMLElement, captureWidth: number): void {
   cloned.style.transform = 'none'
   let parent = cloned.parentElement
   while (parent) {
+    if (parent.hasAttribute('data-pdf-host')) {
+      parent = parent.parentElement
+      continue
+    }
     parent.style.overflow = 'visible'
     parent.style.maxHeight = 'none'
     parent.style.height = 'auto'
@@ -147,7 +141,7 @@ function nextFrame(): Promise<void> {
   })
 }
 
-/** One A4 content box in CSS pixels at the 900px capture width. */
+/** One A4 content box in CSS pixels at the 1080px capture width. */
 function pageContentCssPx(): number {
   return (CONTENT_HEIGHT * CAPTURE_WIDTH) / CONTENT_WIDTH
 }
@@ -200,30 +194,42 @@ function hideExcluded(root: HTMLElement): () => void {
 async function captureElementCanvas(root: HTMLElement): Promise<HTMLCanvasElement> {
   const { default: html2canvas } = await import('html2canvas')
 
-  const dashboard = root.id === REPORT_ID ? root : root.closest<HTMLElement>(`#${REPORT_ID}`)
-  const markedDashboard = Boolean(dashboard && dashboard !== root && !dashboard.hasAttribute('data-pdf-export'))
-  if (markedDashboard) dashboard!.setAttribute('data-pdf-export', 'true')
+  if (document.fonts?.ready) {
+    await document.fonts.ready.catch(() => undefined)
+  }
 
-  root.setAttribute('data-pdf-export', 'true')
-  root.setAttribute('data-pdf-capture', 'true')
-  root.scrollTop = 0
-  window.scrollTo(0, 0)
-  let restoreBox = () => {}
-  let restoreExcluded = () => {}
+  // Render an off-screen clone at CAPTURE_WIDTH so the live visible report never resizes, flashes, or jumps.
+  const host = document.createElement('div')
+  host.setAttribute('aria-hidden', 'true')
+  host.setAttribute('data-pdf-host', 'true')
+  host.style.position = 'fixed'
+  host.style.left = '-100000px'
+  host.style.top = '0'
+  host.style.width = `${CAPTURE_WIDTH}px`
+  host.style.opacity = '0'
+  host.style.pointerEvents = 'none'
+  host.style.zIndex = '-1'
+  host.style.overflow = 'visible'
+
+  const clone = root.cloneNode(true) as HTMLElement
+  clone.removeAttribute('id')
+  clone.setAttribute('data-pdf-export', 'true')
+  clone.setAttribute('data-pdf-capture', 'true')
+  applyCaptureStyles(clone, CAPTURE_WIDTH)
+  clone.querySelectorAll('[data-download-exclude]').forEach((node) => {
+    if (node instanceof HTMLElement) node.style.display = 'none'
+  })
+  host.appendChild(clone)
+  document.body.appendChild(host)
 
   try {
-    restoreBox = relaxFlexItem(root)
-    restoreExcluded = hideExcluded(root)
     await nextFrame()
 
-    // The export stylesheet lays the scorecard out at 900px. A wider windowWidth
-    // (scrollWidth from an overflowing grid) reflows the clone after the height
-    // was measured, and html2canvas then paints the sections on top of each other.
     const captureWidth = CAPTURE_WIDTH
-    const captureHeight = Math.max(root.scrollHeight, root.offsetHeight, 1)
+    const captureHeight = Math.max(clone.scrollHeight, clone.offsetHeight, 1)
     const scale = Math.min(2, 2400 / captureWidth)
 
-    return await html2canvas(root, {
+    return await html2canvas(clone, {
       backgroundColor: '#ffffff',
       scale,
       width: captureWidth,
@@ -235,11 +241,11 @@ async function captureElementCanvas(root: HTMLElement): Promise<HTMLCanvasElemen
       useCORS: true,
       logging: false,
       onclone: (doc) => {
-        const dash = doc.getElementById(REPORT_ID)
-        if (dash) dash.setAttribute('data-pdf-export', 'true')
-        const cloned =
-          doc.querySelector('[data-pdf-capture]') ?? (root.id ? doc.getElementById(root.id) : null)
-        if (cloned instanceof HTMLElement) applyCaptureStyles(cloned, captureWidth)
+        const cloned = doc.querySelector('[data-pdf-capture]')
+        if (cloned instanceof HTMLElement) {
+          cloned.style.opacity = '1'
+          applyCaptureStyles(cloned, captureWidth)
+        }
         doc.querySelectorAll('[data-download-exclude]').forEach((node) => {
           ;(node as HTMLElement).style.display = 'none'
         })
@@ -250,11 +256,7 @@ async function captureElementCanvas(root: HTMLElement): Promise<HTMLCanvasElemen
       },
     })
   } finally {
-    restoreExcluded()
-    restoreBox()
-    root.removeAttribute('data-pdf-export')
-    root.removeAttribute('data-pdf-capture')
-    if (markedDashboard) dashboard!.removeAttribute('data-pdf-export')
+    host.remove()
   }
 }
 
@@ -262,11 +264,15 @@ function blockHasSize(node: HTMLElement): boolean {
   return Math.max(node.scrollHeight, node.offsetHeight) > 0 && Math.max(node.scrollWidth, node.offsetWidth) > 0
 }
 
-/** A row that is laid out side by side must be captured as one picture. Splitting it
- * draws each column at full page width and stacks them, which drops the design. */
-function keepsItsColumns(node: HTMLElement): boolean {
+/** A row that is laid out side by side (flex row or multi-column grid) must be captured as one picture. */
+export function keepsItsColumns(node: HTMLElement): boolean {
   const style = getComputedStyle(node)
   const display = style.display
+  if (display === 'grid' || display === 'inline-grid') {
+    const tracks = style.gridTemplateColumns.trim()
+    if (!tracks || tracks === 'none') return false
+    return tracks.split(/\s+/).length > 1
+  }
   if (display !== 'flex' && display !== 'inline-flex') return false
   const direction = style.flexDirection
   return direction === 'row' || direction === 'row-reverse'
@@ -357,7 +363,7 @@ async function buildPdfFromBlockCanvases(
   const { PDFDocument } = await import('pdf-lib')
   const pdf = await PDFDocument.create()
   pdf.setTitle(title)
-  pdf.setAuthor('HireRight')
+  pdf.setAuthor('FynTalent')
 
   const refWidth = canvases[0]!.width
   const pxToPt = CONTENT_WIDTH / refWidth
@@ -421,7 +427,37 @@ function triggerPdfDownload(pdfBytes: Uint8Array, downloadName: string): void {
   URL.revokeObjectURL(url)
 }
 
-/** One page, A4 width, tall enough for the whole report. Nothing is sliced onto a second page. */
+/** Standard single A4 page fit with balanced margins: guarantees 1 structured A4 page when downloaded. */
+export function fitSingleA4Box(
+  imageWidth: number,
+  imageHeight: number,
+  margin = 24,
+): {
+  pageWidth: number
+  pageHeight: number
+  drawWidth: number
+  drawHeight: number
+  x: number
+  y: number
+} {
+  const maxW = A4_WIDTH - margin * 2
+  const maxH = A4_HEIGHT - margin * 2
+  const safeW = Math.max(1, imageWidth)
+  const safeH = Math.max(1, imageHeight)
+  const scale = Math.min(maxW / safeW, maxH / safeH)
+  const drawWidth = safeW * scale
+  const drawHeight = safeH * scale
+  return {
+    pageWidth: A4_WIDTH,
+    pageHeight: A4_HEIGHT,
+    drawWidth,
+    drawHeight,
+    x: (A4_WIDTH - drawWidth) / 2,
+    y: A4_HEIGHT - margin - drawHeight,
+  }
+}
+
+/** One page, A4 width, tall enough for an unsplit capture when unconstrained. */
 export function singlePageBox(imageWidth: number, imageHeight: number): {
   pageWidth: number
   pageHeight: number
@@ -443,64 +479,63 @@ async function buildSinglePagePdf(canvas: HTMLCanvasElement, title: string): Pro
   const { PDFDocument } = await import('pdf-lib')
   const pdf = await PDFDocument.create()
   pdf.setTitle(title)
-  pdf.setAuthor('HireRight')
-  const box = singlePageBox(canvas.width, canvas.height)
+  pdf.setAuthor('FynTalent')
+  const box = fitSingleA4Box(canvas.width, canvas.height)
   const page = pdf.addPage([box.pageWidth, box.pageHeight])
   const pngBytes = new Uint8Array(await (await canvasToBlob(canvas)).arrayBuffer())
   const image = await pdf.embedPng(pngBytes)
   page.drawImage(image, {
-    x: PAGE_MARGIN,
-    y: PAGE_MARGIN,
+    x: box.x,
+    y: box.y,
     width: box.drawWidth,
     height: box.drawHeight,
   })
   return pdf.save()
 }
 
+function resolveReportRoot(elementId: string): HTMLElement | null {
+  if (elementId === REPORT_ID) {
+    const dialogRoot = document.querySelector(`[role="dialog"] #${REPORT_ID}`)
+    if (dialogRoot instanceof HTMLElement) return dialogRoot
+  }
+  const el = document.getElementById(elementId)
+  return el instanceof HTMLElement ? el : null
+}
+
 /**
- * Download the career report as one PDF page: the full dashboard, in its on-screen columns.
+ * Download the career report as one structured A4 PDF page.
  */
 export async function downloadElementAsPdf(
   elementId: string,
   downloadName: string,
-  title = 'HireRight report',
+  title = 'FynTalent report',
 ): Promise<void> {
-  const root = document.getElementById(elementId)
+  const root = resolveReportRoot(elementId)
   if (!root) throw new Error('Report is not on the page.')
 
-  const restoreScroll = unlockScrollAncestors(root)
-  try {
-    const pdfBytes =
-      elementId === REPORT_ID
-        ? await buildSinglePagePdf(await captureElementCanvas(root), title)
-        : await buildPdfFromBlockCanvases([await captureElementCanvas(root)], title)
-    triggerPdfDownload(pdfBytes, downloadName)
-  } finally {
-    restoreScroll()
-  }
+  const pdfBytes =
+    elementId === REPORT_ID
+      ? await buildSinglePagePdf(await captureElementCanvas(root), title)
+      : await buildPdfFromBlockCanvases([await captureElementCanvas(root)], title)
+  triggerPdfDownload(pdfBytes, downloadName)
 }
 
 export async function downloadScorecardPdf(candidateName = 'candidate'): Promise<void> {
-  const root = document.getElementById(REPORT_ID)
+  const root = resolveReportRoot(REPORT_ID)
   if (!root) throw new Error('Report is not on the page.')
 
-  await downloadElementAsPdf(REPORT_ID, safeFileName(candidateName), 'HireRight career report')
+  await downloadElementAsPdf(REPORT_ID, safeFileName(candidateName), 'FynTalent interview report')
 }
 
 /** PDF bytes for S3 upload (s3.md §4 F). */
 export async function buildScorecardPdfBase64(): Promise<string> {
-  const root = document.getElementById(REPORT_ID)
+  const root = resolveReportRoot(REPORT_ID)
   if (!root) throw new Error('Report is not on the page.')
-  const restoreScroll = unlockScrollAncestors(root)
-  try {
-    const pdfBytes = await buildSinglePagePdf(
-      await captureElementCanvas(root),
-      'HireRight career report',
-    )
-    let binary = ''
-    for (let i = 0; i < pdfBytes.length; i++) binary += String.fromCharCode(pdfBytes[i]!)
-    return btoa(binary)
-  } finally {
-    restoreScroll()
-  }
+  const pdfBytes = await buildSinglePagePdf(
+    await captureElementCanvas(root),
+    'FynTalent interview report',
+  )
+  let binary = ''
+  for (let i = 0; i < pdfBytes.length; i++) binary += String.fromCharCode(pdfBytes[i]!)
+  return btoa(binary)
 }

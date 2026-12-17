@@ -1,7 +1,7 @@
 import { readStoredInterviewInvite } from './interviewInviteGate'
 /**
  * HireRight Interview Agent Client
- * Client-side Gemini helpers (default gemini-3.1-flash-lite; server is source of truth for interviews).
+ * Client-side Gemini helpers (default gemini-3.5-flash-lite; server is source of truth for interviews).
  * Generates interactive, resume-tailored questions and rubric scoring.
  */
 import type { Question } from './interviewEngine'
@@ -11,6 +11,8 @@ import { apiFetch } from './api'
 import { defaultInterviewer, interviewerFromServer, type InterviewerPersona } from './interviewerPersona'
 import { ensureApiSession } from './apiSession'
 import { clientLlmAllowed } from './clientLlm'
+import { hasValidResumeForInterview } from './interviewReadiness'
+import { readInviteInterviewContext } from './interviewInviteGate'
 import { candidateFullName, getUser, resolveCandidateName } from './store'
 import { INTERVIEW_TURN_COUNT } from './adaptiveInterview'
 import {
@@ -50,11 +52,17 @@ const GEMINI_BASE_URL = (
       'https://generativelanguage.googleapis.com/v1beta/openai'
 ).replace(/\/$/, '')
 const GEMINI_FLASH_LITE =
-  import.meta.env.VITE_PRIMARY_MODEL || 'gemini-3.1-flash-lite'
+  import.meta.env.VITE_PRIMARY_MODEL || 'gemini-3.5-flash-lite'
 const GEMINI_MODEL = GEMINI_FLASH_LITE
 
 /** Error name thrown when /api/interview/start answers 402: the candidate must pay for a retake first. */
 export const RETAKE_PAYMENT_REQUIRED_ERROR = 'RetakePaymentRequiredError'
+
+/** Error name thrown when starting an interview without a parsed/uploaded resume. */
+export const RESUME_REQUIRED_ERROR = 'ResumeRequiredError'
+
+/** Error name thrown when starting an interview before onboarding tasks are completed. */
+export const ONBOARDING_INCOMPLETE_ERROR = 'OnboardingIncompleteError'
 
 export type InterviewStartResponse = {
   sessionId: string | null
@@ -138,6 +146,46 @@ export async function enterInterviewSession(sessionId: string): Promise<void> {
   throw err
 }
 
+export type RecordAnswerOutcome = {
+  ok: boolean
+  status: number
+  terminal?: boolean
+  rateLimited?: boolean
+}
+
+const RECORD_ANSWER_TIMEOUT_MS = 8_000
+
+/** Detailed version used by the durable background outbox to distinguish terminal 4xx vs transient retries. */
+export async function recordInterviewAnswerDetailed(options: {
+  sessionId: string | null
+  questionIndex: number
+  question: Question
+  answer: string
+  advanceReason?: string
+}): Promise<RecordAnswerOutcome> {
+  if (!isServerInterviewSession(options.sessionId)) {
+    return { ok: false, status: 0, terminal: true }
+  }
+  try {
+    const res = await apiFetch('/api/interview/answer', {
+      method: 'POST',
+      background: true,
+      signal: AbortSignal.timeout(RECORD_ANSWER_TIMEOUT_MS),
+      body: JSON.stringify(options),
+    })
+    if (res.ok) return { ok: true, status: res.status }
+    const terminal = res.status === 400 || res.status === 404 || res.status === 409 || res.status === 410
+    return {
+      ok: false,
+      status: res.status,
+      terminal,
+      rateLimited: res.status === 429,
+    }
+  } catch {
+    return { ok: false, status: 0, terminal: false }
+  }
+}
+
 /** Stores one answer on the server as it is given, so a reload resumes with it. Best effort, never blocks. */
 export async function recordInterviewAnswer(options: {
   sessionId: string | null
@@ -147,17 +195,8 @@ export async function recordInterviewAnswer(options: {
   /** Why the question moved on (answerTiming.AdvanceReason), stored with the turn for diagnosis. */
   advanceReason?: string
 }): Promise<boolean> {
-  if (!isServerInterviewSession(options.sessionId)) return false
-  try {
-    const res = await apiFetch('/api/interview/answer', {
-      method: 'POST',
-      background: true,
-      body: JSON.stringify(options),
-    })
-    return res.ok
-  } catch {
-    return false
-  }
+  const out = await recordInterviewAnswerDetailed(options)
+  return out.ok
 }
 
 export type JobLinkedInterviewMeta = {
@@ -207,7 +246,7 @@ export async function checkLlmStatus(): Promise<{
     return {
       active: false,
       model: 'server-api',
-      provider: 'HireRight API',
+      provider: 'FynTalent API',
       message: 'Use the Node API for LLM in production (or set VITE_GEMINI_API_KEY).',
     }
   }
@@ -324,6 +363,26 @@ export async function startInterviewSession(
       consentErr.name = 'ConsentRequiredError'
       throw consentErr
     }
+    if ((data as { code?: string }).code === 'RESUME_REQUIRED') {
+      const resumeErr = new Error(
+        String(
+          (data as { error?: string }).error ||
+            'Upload your resume before starting the interview — questions are tailored from your resume.',
+        ),
+      )
+      resumeErr.name = RESUME_REQUIRED_ERROR
+      throw resumeErr
+    }
+    if ((data as { code?: string }).code === 'ONBOARDING_INCOMPLETE') {
+      const onboardingErr = new Error(
+        String(
+          (data as { error?: string }).error ||
+            'Complete your onboarding profile and upload your resume before starting the interview.',
+        ),
+      )
+      onboardingErr.name = ONBOARDING_INCOMPLETE_ERROR
+      throw onboardingErr
+    }
     if (res.status === 409 && (data as { code?: string }).code === 'INTERVIEW_BOOKED') {
       // A booked slot that has not opened: the server enforces the lock in every tab. Never go offline.
       const d = data as { error?: string; booking?: InterviewBooking; serverNow?: string }
@@ -433,11 +492,22 @@ export async function startInterviewSession(
       (err instanceof Error &&
         (err.name === 'ConsentRequiredError' ||
           err.name === RETAKE_PAYMENT_REQUIRED_ERROR ||
-          err.name === INTERVIEW_BOOKED_ERROR))
+          err.name === INTERVIEW_BOOKED_ERROR ||
+          err.name === RESUME_REQUIRED_ERROR ||
+          err.name === ONBOARDING_INCOMPLETE_ERROR))
     ) {
       throw err
     }
     console.warn('[interview] server start failed — continuing offline (no video/review sync):', err)
+  }
+
+  const localInviteResume = readInviteInterviewContext()?.resumeText
+  if (!hasValidResumeForInterview(agentProfile, localInviteResume)) {
+    const resumeErr = new Error(
+      'Upload your resume and complete your onboarding profile before starting the interview — questions are tailored from your resume.',
+    )
+    resumeErr.name = RESUME_REQUIRED_ERROR
+    throw resumeErr
   }
 
   const offlineTotalTurns = resolveInterviewTotalTurns(
@@ -534,7 +604,7 @@ export async function processInterviewTurn(options: {
 }
 
 /**
- * Score interview responses via HireRight API (server uses gemini-3.1-flash-lite).
+ * Score interview responses via HireRight API (server uses gemini-3.5-flash-lite).
  */
 async function scoreWithGeminiDirect(options: {
   role: string
@@ -554,7 +624,7 @@ async function scoreWithGeminiDirect(options: {
     resumeAnchor: q.resumeAnchor || 'General experience',
   }))
 
-  const system = `You are HireRight's chief AI assessment evaluator powered by Google Gemini.
+  const system = `You are FynTalent's chief AI assessment evaluator powered by Google Gemini.
 Evaluate the candidate for role ${options.role} (${options.level}) using three internal rubrics (0–100 each):
 - Correctness vs question + resume (penalize invented facts)
 - Depth: tools, trade-offs, metrics, ownership
@@ -562,13 +632,14 @@ Evaluate the candidate for role ${options.role} (${options.level}) using three i
 
 Per-answer weights vary: technical/skill questions weight correctness+depth ~80% total; project/behavioral questions weight communication higher.
 
-Return ONLY valid JSON. Use candidate-facing category labels (NOT internal rubric names):
+Return ONLY valid JSON. Use these exact four candidate-facing pillar labels (0–100 each, NEVER internal rubric names):
 {
   "overall": 85,
   "categories": [
-    {"label": "Role fit", "score": 88},
-    {"label": "Impact & examples", "score": 82},
-    {"label": "Clarity", "score": 86}
+    {"label": "Domain Command", "score": 88},
+    {"label": "Analytical Thinking", "score": 84},
+    {"label": "Applied Execution", "score": 82},
+    {"label": "Narrative Poise", "score": 86}
   ],
   "strengths": ["Specific, personalized bullets from THIS interview only"],
   "improvements": ["Specific, personalized growth bullets from THIS interview only"],
@@ -617,12 +688,13 @@ Return ONLY valid JSON. Use candidate-facing category labels (NOT internal rubri
     const parsed = JSON.parse(match[0])
     const overall = typeof parsed.overall === 'number' ? parsed.overall : 80
 
-    const categories = Array.isArray(parsed.categories) && parsed.categories.length >= 3
-      ? parsed.categories.slice(0, 3)
+    const categories = Array.isArray(parsed.categories) && parsed.categories.length >= 4
+      ? parsed.categories.slice(0, 4)
       : [
-          { label: 'Role fit', score: overall },
-          { label: 'Impact & examples', score: overall },
-          { label: 'Clarity', score: overall },
+          { label: 'Domain Command', score: overall },
+          { label: 'Analytical Thinking', score: overall },
+          { label: 'Applied Execution', score: overall },
+          { label: 'Narrative Poise', score: overall },
         ]
 
     const strengths = Array.isArray(parsed.strengths) ? parsed.strengths.map(String) : []
@@ -634,6 +706,7 @@ Return ONLY valid JSON. Use candidate-facing category labels (NOT internal rubri
       return {
         question: q.text,
         answer: answerText,
+        category: q.category,
         score: typeof fb?.score === 'number' ? fb.score : overall,
         wordCount: answerText.split(/\s+/).filter(Boolean).length,
         keywordsHit: (q.keywords ?? []).filter((k) => answerText.toLowerCase().includes(k.toLowerCase())),
@@ -686,33 +759,47 @@ export async function scoreInterviewRemote(options: {
   const agentProfile = enrichProfileForAgent(options.profile)
   await ensureApiSession()
 
-  // 1. Backend scoring (resume agent + optional LLM refine)
-  try {
-    const res = await apiFetch('/api/interview/score', {
-      method: 'POST',
-      // Runs after the candidate has left the room; /interview/complete shows its own "Scoring…" state.
-      background: true,
-      body: JSON.stringify({
-        sessionId: options.sessionId,
-        role: options.role,
-        level: options.level,
-        questions: options.questions,
-        answers: options.answers,
-        profile: agentProfile,
-        integrity: options.integrity,
-      }),
-    })
-    if (res.ok) {
-      const data = await res.json()
-      if (data.interview) {
-        return data.interview as InterviewResult
+  const serverSession = isServerInterviewSession(options.sessionId)
+  // 1. Backend scoring (authoritative for live server sessions; retry once on transient failure)
+  let serverError: Error | null = null
+  for (let attempt = 0; attempt < (serverSession ? 2 : 1); attempt += 1) {
+    try {
+      const res = await apiFetch('/api/interview/score', {
+        method: 'POST',
+        // Runs after the candidate has left the room; /interview/complete shows its own "Scoring…" state.
+        background: true,
+        body: JSON.stringify({
+          sessionId: options.sessionId,
+          role: options.role,
+          level: options.level,
+          questions: options.questions,
+          answers: options.answers,
+          profile: agentProfile,
+          integrity: options.integrity,
+        }),
+      })
+      if (res.ok) {
+        const data = await res.json()
+        if (data.interview) {
+          return data.interview as InterviewResult
+        }
       }
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string }
+      serverError = new Error(errBody.error || `Could not score your interview (${res.status}).`)
+      if (res.status < 500 && res.status !== 429) break
+    } catch (err) {
+      serverError = err instanceof Error ? err : new Error('Could not reach the scoring server.')
     }
-  } catch {
-    // continue to Gemini / local
+    if (serverSession && attempt === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 600))
+    }
   }
 
-  // 2. Direct Gemini scoring — dev only. Non-technical interviews stay on the local rubric
+  if (serverSession) {
+    throw serverError || new Error('We could not save your official interview score. Please retry.')
+  }
+
+  // 2. Direct Gemini scoring — dev / explicit offline only. Non-technical interviews stay on the local rubric
   // scorer so a tool/code prompt cannot grade a judgment answer.
   const nonTechnicalInterview = options.questions.some((q) => q.questionModel === 'non_technical')
   if (clientLlmAllowed() && !nonTechnicalInterview) {
@@ -724,7 +811,7 @@ export async function scoreInterviewRemote(options: {
     }
   }
 
-  // 3. Local interview scoring
+  // 3. Local interview scoring (offline mode)
   return runLocalInterviewScore({ ...options, profile: agentProfile })
 }
 

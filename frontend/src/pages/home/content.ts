@@ -1,120 +1,103 @@
-import type { HrIconName } from '../../components/HrIcon'
+/**
+ * Minimalist, truthful content for the HireRighttt Home Page.
+ * Kept short and simple so visitors understand the product in seconds;
+ * full report, comparison, and pricing details live on dedicated routes.
+ */
 
-/** Home page copy rendered from structured lists. One-off headlines stay inline in each section. */
+export const HERO_CONTENT = {
+  eyebrow: 'AI voice & keyboard interviews',
+  headlinePlain: 'Prove real skill,',
+  serifItalicAccent: 'beyond the résumé.',
+  subheadline:
+    'Have a 15-minute interview with Ava. Speak or type anytime, and leave with a clear 360° Career Report.',
+  reassuranceLine: 'First interview ₹0 · Employer invites always ₹0',
+  preview: {
+    avaName: 'Ava',
+    avaRole: 'AI Interviewer',
+    badge: 'Sample',
+    userLine: 'We moved payment webhooks into a retry-safe queue and cut response time from 680 ms to 110 ms.',
+    avaLine: 'How did you prevent duplicate charges when the payment gateway timed out?',
+    footnote: 'Speak via Deepgram Nova-3 or use your keyboard · 8–10 turns',
+  },
+} as const
 
-export type Step = { num: string; title: string; text: string }
+export type Step = {
+  num: string
+  title: string
+  text: string
+}
 
 export const STEPS: readonly Step[] = [
   {
     num: '01',
-    title: 'Add your background',
-    text: 'Create a free account and upload your résumé (PDF, DOCX, or TXT up to 2 MB), or fill in your details in a few minutes.',
+    title: 'Share your résumé',
+    text: 'Upload a PDF, DOCX, or TXT (up to 2 MB), or type a quick summary.',
   },
   {
     num: '02',
-    title: 'Talk it through with Ava',
-    text: 'A 15-minute interview now or at a time you book. Ava follows what you have done, and you can speak or switch to keyboard anytime.',
+    title: 'Talk or type with Ava',
+    text: 'Answer 8 tailored questions in 15 minutes. Speak or type whenever you like.',
   },
   {
     num: '03',
     title: 'Get your 360° Report',
-    text: 'Finish with a Career Score, the roles that fit you, top strengths, growth areas, and clear coach notes you can revisit.',
+    text: 'See your Career Score (0–1000), best-fit roles, Q&A notes, and a PDF copy.',
   },
 ]
 
-export type FairnessPoint = { icon: HrIconName; title: string; text: string }
-
-export const FAIRNESS_POINTS: readonly FairnessPoint[] = [
-  {
-    icon: 'shield-check',
-    title: 'Résumé-grounded follow-ups',
-    text: 'Ava asks follow-ups shaped by your real projects rather than generic trivia. AI signals are advisory — people always make hiring decisions.',
-  },
-  {
-    icon: 'message',
-    title: 'Speak or type equality',
-    text: 'Answer aloud through your microphone, or switch to the keyboard and type anytime without penalty.',
-  },
-  {
-    icon: 'eye',
-    title: 'Single-person camera check',
-    text: 'Presence checks confirm one person is in view and facing the screen during the session — never biometric facial recognition.',
-  },
-  {
-    icon: 'lock',
-    title: 'Visibility on your terms',
-    text: 'Choose whether your profile appears in the employer talent marketplace or stays private to you. Switch or export your data anytime.',
-  },
-]
-
-/** Short answers to what candidates ask before they start. Each item matches how the product works today. */
-export type Question = { q: string; a: string }
+export type Question = {
+  id: string
+  q: string
+  a: string
+}
 
 export const QUESTIONS: readonly Question[] = [
   {
-    q: 'Is it free to start?',
-    a: 'Creating an account is ₹0, and your first 15-minute career interview and 360° Report are included free. Employer-invited job interviews are always ₹0. If you want a fresh career report later, an optional retake is ₹89.',
+    id: 'pricing-free-retake',
+    q: 'Is my first interview really free?',
+    a: 'Yes. Your account, first 15-minute interview, and 360° Report are ₹0. Employer job invites are always ₹0, too. You only pay ₹89 if you choose to retake your career interview later.',
   },
   {
-    q: 'What do I need to take the interview?',
-    a: 'A device with a camera and microphone, a quiet spot for about 15 minutes, and optionally a résumé (PDF, DOCX, or TXT up to 2 MB). Nothing to study beforehand.',
+    id: 'voice-keyboard-parity',
+    q: 'Can I type instead of speaking?',
+    a: 'Yes. You can speak via Deepgram Nova-3 or click "Use keyboard" on any turn. Both use the exact same scoring rubric with zero penalty.',
   },
   {
-    q: 'Who is Ava, and what if I’d rather type?',
-    a: 'Ava is HireRighttt’s AI interviewer, guided by one of two consistent session voices and portraits — Ananya or Arjun. Speaking is quickest, or you can switch to the keyboard and type any answer instead.',
-  },
-  {
-    q: 'Why does the interview need my camera?',
-    a: 'To keep sessions fair. A single-person camera check confirms one person is in view and facing the screen — it does not run facial recognition or identify who you are.',
-  },
-  {
-    q: 'What is recorded?',
-    a: 'Nothing starts until you give consent. Audio and video are recorded during your session so AI can transcribe and score your answers into your 360° Career Report.',
-  },
-  {
-    q: 'Who can see my profile?',
-    a: 'You control visibility anytime: share your profile in the employer talent marketplace or keep it private to you. Switch your setting or download your data whenever you like.',
+    id: 'privacy-human-decisions',
+    q: 'Does AI auto-reject people or use facial recognition?',
+    a: 'Never. The camera only checks that one person is in frame—no facial recognition or biometrics. Real people always make every hiring decision.',
   },
 ]
 
-export const REPORT_INCLUDES: readonly string[] = [
-  'A Career Score, plus a score for each skill area',
-  'Roles that fit you, with a match percentage for each',
-  'Your top strengths and clear growth areas',
-  'What to work on next, with Ava’s coach notes',
-  'Résumé suggestions, if you added a résumé',
-]
-
-/** One option in the conversation preview dialog and the follow-up Ava would ask. */
 export type DemoAnswer = { id: string; label: string; lead: string; follow: string }
 
 export const DEMO_ANSWERS: readonly DemoAnswer[] = [
   {
-    id: 'direction',
-    label: "I'm not sure which career is right for me",
-    lead: 'Let’s look at what you enjoy doing.',
+    id: 'system-depth',
+    label: 'Show real system depth beyond my CV',
+    lead: 'Let’s look at a real decision.',
     follow:
-      'What’s one thing you’ve done — at college, at work, or on your own — that you genuinely enjoyed?',
+      'Pick a workflow you owned from start to finish. What slowed down first under heavy load, and how did you prove the fix worked?',
   },
   {
-    id: 'interviews',
-    label: "I'm applying but not getting interviews",
-    lead: 'Let’s look at the roles you want.',
+    id: 'role-fit',
+    label: 'Find out which roles fit me best',
+    lead: 'Let’s match your strengths to real roles.',
     follow:
-      'What sort of jobs have you been applying for, and is there one part of your experience you wish stood out more?',
+      'Think of a recent project where your team relied on you. Were you cleaning up data, designing the system, or keeping delivery on track?',
   },
   {
-    id: 'growth',
-    label: "I'm ready for a bigger opportunity",
-    lead: 'What would you like to change?',
+    id: 'jd-job-link',
+    label: 'Open a company /apply link (20-min screen)',
+    lead: 'Here’s how a job-specific screen starts.',
     follow:
-      'More responsibility, a new kind of work, or a different pace? What’s the change you’re hoping for?',
+      'Looking at the main responsibilities in this role, which past project best shows you’ve done that kind of work?',
   },
   {
-    id: 'change',
-    label: 'I want to switch careers',
-    lead: 'Let’s look at the skills you could bring with you.',
+    id: 'domain-switch',
+    label: 'Switch fields without getting filtered out',
+    lead: 'Let’s highlight skills that carry over.',
     follow:
-      'Which parts of your work would you happily keep doing, even in a completely different job?',
+      'What’s one problem-solving or communication habit from your past work that helps you most in this new role?',
   },
 ]

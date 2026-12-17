@@ -22,11 +22,14 @@
   box-sizing: border-box;
 }
 
-/* Top spacing for the password reset pages (ContactPage sets its own inline). */
+/* Top spacing for the password reset & force-password-change pages. */
 .authStage {
   flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
   padding-top: var(--space-8, 32px);
-  padding-bottom: var(--space-8, 32px);
+  padding-bottom: var(--space-10, 40px);
 }
 
 /* The auth card: 416px, radius 18, serene ambient shadow. */
@@ -35,11 +38,44 @@
   max-width: 416px;
   margin: 0 auto;
   box-sizing: border-box;
-  padding: 38px 34px;
+  padding: 36px 32px;
   background: var(--ds-surface, #ffffff);
   border: 1px solid rgba(226, 232, 240, 0.9);
   border-radius: 18px;
   box-shadow: 0 4px 6px -1px rgba(15, 23, 42, 0.03), 0 20px 40px -12px rgba(15, 23, 42, 0.07);
+}
+
+.cardHead {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2, 8px);
+}
+
+.cardHead h1 {
+  margin-top: var(--space-2, 8px);
+}
+
+.sub {
+  margin: 0;
+  font-size: var(--fs-body, 0.9375rem);
+  line-height: 1.55;
+  color: var(--ds-text-muted, #5f6686);
+  overflow-wrap: anywhere;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--form-label-gap, 6px);
+  min-width: 0;
+}
+
+.hint {
+  margin: 0;
+  font-size: var(--fs-xs, 0.8125rem);
+  line-height: 1.45;
+  color: var(--ds-text-muted, #5f6686);
 }
 
 /* Eyebrow above the card title (contact page). */
@@ -117,10 +153,10 @@
   height: 44px;
   padding: 0 14px;
   box-sizing: border-box;
-  border: 1px solid #cbd5e1;
+  border: 1px solid var(--ds-border-strong, #c6d9fb);
   border-radius: 10px;
   background: var(--ds-surface, #ffffff);
-  color: var(--ds-text, #141638);
+  color: var(--ds-text, #071c63);
   font: inherit;
   font-size: var(--fs-body, 0.9375rem);
   font-weight: 400;
@@ -141,16 +177,27 @@
 .form input::placeholder,
 .form textarea::placeholder,
 .settingsFields input::placeholder {
-  color: #6b7089;
+  color: var(--ds-text-subtle, #7889b2);
+}
+
+.formInput:hover:not(:focus):not(.formInputInvalid),
+.form input:not([type='checkbox']):hover:not(:focus),
+.form textarea:hover:not(:focus),
+.settingsFields input:not([type='checkbox']):hover:not(:focus) {
+  border-color: var(--ds-brand-border, #94a3b8);
 }
 
 .formInput:focus,
+.formInput:focus-visible,
 .form input:not([type='checkbox']):focus,
+.form input:not([type='checkbox']):focus-visible,
 .form textarea:focus,
-.settingsFields input:not([type='checkbox']):focus {
+.form textarea:focus-visible,
+.settingsFields input:not([type='checkbox']):focus,
+.settingsFields input:not([type='checkbox']):focus-visible {
   outline: none;
-  border-color: #4f46e5;
-  box-shadow: 0 0 0 1px #4f46e5, 0 0 0 4px rgba(79, 70, 229, 0.12), 0 1px 2px rgba(15, 23, 42, 0.04);
+  border-color: var(--ds-brand, #2f6bff);
+  box-shadow: 0 0 0 1px var(--ds-brand, #2f6bff), 0 0 0 4px rgba(47, 107, 255, 0.16), 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
 .form input[type='checkbox'],
@@ -179,7 +226,7 @@
   box-sizing: border-box;
   border: 1px solid transparent;
   border-radius: var(--radius-md, 10px);
-  background: linear-gradient(135deg, #4f46e5 0%, #4338ca 100%);
+  background: var(--hr-brand-gradient, linear-gradient(135deg, #2563eb 0%, #38bdf8 100%));
   color: #ffffff;
   font: inherit;
   font-size: var(--fs-body, 0.9375rem);
@@ -187,18 +234,25 @@
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 4px 12px rgba(79, 70, 229, 0.22);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 4px 14px rgba(47, 107, 255, 0.28);
   transition:
     background 0.18s ease,
     transform 0.15s cubic-bezier(0.16, 1, 0.3, 1),
-    box-shadow 0.18s ease;
+    box-shadow 0.18s ease,
+    opacity 0.18s ease;
+}
+
+.submit:focus-visible,
+.loginPillBtn:focus-visible {
+  outline: 2px solid var(--ds-brand, #2f6bff);
+  outline-offset: 2px;
 }
 
 .submit:hover:not(:disabled),
 .loginPillBtn:hover:not(:disabled) {
-  background: linear-gradient(135deg, #4338ca 0%, #3730a3 100%);
+  filter: brightness(1.06);
   transform: translateY(-1px);
-  box-shadow: 0 6px 16px rgba(79, 70, 229, 0.3);
+  box-shadow: 0 6px 18px rgba(47, 107, 255, 0.36);
 }
 
 .submit:active:not(:disabled),
@@ -211,6 +265,7 @@
 .loginPillBtn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+  transform: none;
   box-shadow: none;
 }
 
@@ -359,7 +414,7 @@
 /* ── Split sign in / sign up layout ── */
 .splitPage {
   display: grid;
-  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   height: 100vh;
   height: 100dvh;
   background: var(--ds-surface, #ffffff);
@@ -367,14 +422,41 @@
 }
 
 .splitLeft {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--ds-text, #141638);
+  background: #081234;
   color: #ffffff;
 }
 
+.splitLeftCanvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+}
+
+.splitLeftScrim {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgb(8 18 52 / 0.72) 0%,
+    rgb(8 18 52 / 0.34) 46%,
+    rgb(8 18 52 / 0) 78%
+  );
+}
+
 .splitLeftInner {
+  position: relative;
+  z-index: 2;
+  pointer-events: none;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -386,6 +468,7 @@
 
 .brandLink {
   width: fit-content;
+  pointer-events: auto;
 }
 
 .splitLeft a:focus-visible {
@@ -393,17 +476,21 @@
 }
 
 .splitLeftCopy {
-  max-width: 440px;
+  max-width: 520px;
+  margin-block: auto;
 }
 
 .leftHeadline {
   margin: 0;
-  font-size: var(--fs-page-title, 1.75rem);
-  font-weight: 700;
-  line-height: 1.2;
-  letter-spacing: -0.02em;
+  font-family: 'PT Serif', Georgia, serif;
+  font-size: clamp(2.15rem, 3vw, 2.85rem);
+  font-weight: 400;
+  line-height: 1.24;
+  letter-spacing: -0.005em;
   color: #ffffff;
   text-wrap: balance;
+  -webkit-font-smoothing: antialiased;
+  text-shadow: 0 2px 18px rgb(5 6 12 / 0.65);
 }
 
 .leftSubtitle {
@@ -412,6 +499,7 @@
   font-size: var(--fs-body-lg, 1rem);
   line-height: 1.6;
   color: var(--ds-border, #e5e5ef);
+  text-shadow: 0 1px 12px rgb(5 6 12 / 0.75);
 }
 
 .leftChecklist {
@@ -457,17 +545,17 @@
   padding: var(--space-12, 48px) var(--space-8, 32px);
   box-sizing: border-box;
   overflow-y: auto;
-  background: var(--ds-surface, #ffffff);
+  background: #ffffff;
 }
 
 .splitFormWrap {
   width: 100%;
   max-width: 416px;
   margin: auto;
-  background: var(--ds-surface, #ffffff);
+  background: #ffffff;
   border: 1px solid rgba(226, 232, 240, 0.9);
   border-radius: 18px;
-  padding: 38px 34px;
+  padding: 36px 32px;
   box-shadow: 0 4px 6px -1px rgba(15, 23, 42, 0.03), 0 20px 40px -12px rgba(15, 23, 42, 0.07);
   box-sizing: border-box;
   transition: box-shadow 0.25s cubic-bezier(0.16, 1, 0.3, 1);
@@ -567,11 +655,13 @@
 
 /* Inline field validation. */
 .formInput.formInputInvalid,
-.formInput.formInputInvalid:focus {
+.formInput.formInputInvalid:focus,
+.formInput.formInputInvalid:focus-visible {
   border-color: var(--ds-danger, #be123c);
 }
 
-.formInput.formInputInvalid:focus {
+.formInput.formInputInvalid:focus,
+.formInput.formInputInvalid:focus-visible {
   box-shadow: 0 0 0 1px var(--ds-danger, #be123c), 0 0 0 4px rgba(190, 18, 60, 0.12);
 }
 
@@ -598,17 +688,26 @@
   gap: var(--space-2, 8px);
 }
 
-/* "You're applying for X at Y" — keeps a job/invite link's context through sign-in. */
+/* "You're applying for X at Y" — floating bottom-right corner card so the auth card stays clean. */
 .contextBanner {
+  position: fixed;
+  right: var(--space-6, 24px);
+  bottom: var(--space-6, 24px);
+  z-index: 900;
   display: flex;
   align-items: flex-start;
   gap: var(--space-3, 12px);
-  margin: 0 0 var(--space-5, 20px);
+  max-width: 360px;
+  margin: 0;
   padding: var(--space-3, 12px) var(--space-4, 16px);
   border: 1px solid var(--ds-brand-border, #c7d2fe);
-  border-radius: var(--radius-md, 10px);
-  background: var(--ds-brand-soft, #eef2ff);
+  border-radius: 14px;
+  background: rgb(255 255 255 / 0.96);
+  backdrop-filter: blur(12px);
   color: var(--ds-text, #141638);
+  box-shadow:
+    0 12px 32px -10px rgb(20 22 56 / 0.16),
+    0 4px 12px -4px rgb(80 70 229 / 0.12);
 }
 
 .contextBanner svg {
@@ -896,23 +995,33 @@
 /* ── Phone ── */
 @media (max-width: 640px) {
   .card {
-    padding: var(--space-6, 24px);
+    padding: var(--space-6, 24px) var(--space-5, 20px);
+    border-radius: var(--radius-lg, 14px);
   }
 
   .shell {
-    padding-bottom: var(--space-12, 48px);
+    padding: 0 var(--space-4, 16px) var(--space-12, 48px);
   }
 
   .authStage {
-    padding-top: var(--space-4, 16px);
+    justify-content: flex-start;
+    padding-top: var(--space-6, 24px);
+    padding-bottom: var(--space-6, 24px);
   }
 
   .splitLeftInner {
     padding: var(--space-3, 12px) var(--space-4, 16px);
   }
 
+  .contextBanner {
+    right: var(--space-4, 16px);
+    left: var(--space-4, 16px);
+    bottom: var(--space-4, 16px);
+    max-width: none;
+  }
+
   .splitRight {
-    padding: var(--space-6, 24px) var(--space-4, 16px) var(--space-12, 48px);
+    padding: var(--space-6, 24px) var(--space-4, 16px) var(--space-10, 40px);
   }
 
   /* On a phone the page is the card: no nested frame, full width for the fields. */
@@ -962,6 +1071,15 @@
   }
 }
 
+.btnPrimary:focus-visible,
+.btnSecondary:focus-visible,
+.form input[type='checkbox']:focus-visible,
+.termsRow input:focus-visible,
+.checkRow input:focus-visible {
+  outline: var(--ds-focus-outline, 2px solid var(--ds-brand, #5046e5));
+  outline-offset: 2px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .formInput,
   .form input,
@@ -971,7 +1089,89 @@
   .loginPillBtn,
   .btnPrimary,
   .btnSecondary,
-  .settingsRow {
+  .settingsRow,
+  .splitFormWrap,
+  .orgCalloutLink svg {
     transition: none;
   }
+
+  .orgCalloutLink:hover svg {
+    transform: none;
+  }
+}
+
+/* ── Secondary login method switch button ── */
+.otpSwitchBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 24px;
+  box-sizing: border-box;
+  border: 1px solid var(--ds-border-strong, #d6d7e5);
+  border-radius: var(--radius-md, 10px);
+  background: var(--ds-surface, #ffffff);
+  color: var(--ds-text, #141638);
+  font: inherit;
+  font-size: var(--fs-sm, 0.875rem);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    color 140ms ease,
+    background-color 140ms ease;
+}
+
+.otpSwitchBtn:hover:not(:disabled) {
+  border-color: var(--ds-brand, #5046e5);
+  color: var(--ds-brand-hover, #4338ca);
+  background: var(--ds-surface-subtle, #f6f6fb);
+}
+
+.otpSwitchBtn:focus-visible {
+  outline: var(--ds-focus-outline, 2px solid var(--ds-brand, #5046e5));
+  outline-offset: 2px;
+}
+
+.otpSwitchBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ── Email OTP verification step ── */
+.otpPanel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4, 16px);
+  padding: var(--space-4, 16px);
+  border: 1px solid var(--ds-border, #e5e5ef);
+  border-radius: var(--radius-md, 10px);
+  background: var(--ds-surface-subtle, #f6f6fb);
+}
+
+.otpMetaRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2, 8px);
+  flex-wrap: wrap;
+}
+
+.otpEmailText {
+  font-size: var(--fs-sm, 0.875rem);
+  color: var(--ds-text-secondary, #363b5c);
+  overflow-wrap: anywhere;
+}
+
+.otpResendRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--fs-sm, 0.875rem);
+}
+
+.otpTimerText {
+  color: var(--ds-text-muted, #5f6686);
+  font-size: var(--fs-xs, 0.8125rem);
 }

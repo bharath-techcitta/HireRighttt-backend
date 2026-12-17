@@ -6,7 +6,13 @@ import { consumeInviteReturn, peekInviteReturn, rememberInviteReturn } from './i
 import { apiMe, getApiToken, hasApiSession, markCookieSession, setApiToken } from './api'
 import { isNetworkFailure } from './networkFailure'
 import { initialFormData, type ProfileFormData } from '../data/wizard'
-import { isOnboardingComplete, onboardingResumeStep, ONBOARDING_STEP_COUNT } from './onboardingProgress'
+import {
+  hasExistingUserLoginSession,
+  hasInterviewStartedOrBooked,
+  isOnboardingComplete,
+  onboardingResumeStep,
+  ONBOARDING_STEP_COUNT,
+} from './onboardingProgress'
 import { getProfile, getUser, logout, saveProfile, type User } from './store'
 
 export const AUTH_INVALID_MSG_KEY = 'hireright.authInvalidMessage'
@@ -77,7 +83,7 @@ export async function apiSessionStatus(): Promise<'valid' | 'invalid' | 'offline
     return 'valid'
   }
   try {
-    const me = (await apiMe()) as { user?: { email?: string } }
+    const me = (await apiMe({ lite: true })) as { user?: { email?: string } }
     const tokenEmail = me.user?.email?.trim().toLowerCase()
     if (!tokenEmail || tokenEmail !== expected) {
       if (tokenEmail && getApiToken()) {
@@ -115,11 +121,18 @@ export async function restoreOnboardingFromServer(): Promise<void> {
     if (!user || user.role === 'employer' || !hasApiSession()) return
     if (isOnboardingComplete(getProfile())) return
     const me = (await apiMe()) as {
-      profile?: { completedSteps?: number } | null
+      profile?: { completedSteps?: number; interviewNotes?: string } | null
       interview?: unknown
+      hasStartedInterview?: boolean
+      hasBookedInterview?: boolean
     }
-    const serverDone = (me.profile?.completedSteps ?? 0) >= ONBOARDING_STEP_COUNT
-    if (!serverDone && !me.interview) return
+    const serverDone =
+      (me.profile?.completedSteps ?? 0) >= ONBOARDING_STEP_COUNT ||
+      Boolean(me.profile?.interviewNotes?.startsWith('Scheduled:')) ||
+      Boolean(me.hasStartedInterview) ||
+      Boolean(me.hasBookedInterview) ||
+      Boolean(me.interview)
+    if (!serverDone) return
     const merged = { ...initialFormData, ...(me.profile || {}), ...(getProfile() || {}), resumeFile: null }
     saveProfile(merged as ProfileFormData, ONBOARDING_STEP_COUNT)
   } catch {
@@ -130,13 +143,18 @@ export async function restoreOnboardingFromServer(): Promise<void> {
 /** Legacy completedSteps value once the profile (resume) step of onboarding is saved. */
 const PROFILE_STEP_DONE = 3
 
-/** Post-login route (mirrors AuthPages.navigateAfterLogin rules). */
+export type AuthFlowMode = 'login' | 'signup'
+
+/** Post-login / post-signup route: new signups go to onboarding, existing user logins go to dashboard. */
 export function resolveAuthenticatedDestination(
   user: User,
   fromPath?: string | null,
   forcedPath?: string,
+  options?: { authMode?: AuthFlowMode },
 ): string {
   if (forcedPath) return forcedPath
+  if (user.mustChangePassword) return '/change-password'
+  const authMode = options?.authMode
 
   const isUploadIntent =
     typeof sessionStorage !== 'undefined' &&
@@ -165,13 +183,20 @@ export function resolveAuthenticatedDestination(
     rememberInviteReturn(pendingInvite)
     return '/onboarding?step=1'
   }
+
+  // Brand-new candidate signup always starts onboarding from step 1.
+  if (authMode === 'signup') {
+    return '/onboarding?step=1'
+  }
+
   // A retake purchase must stay on the pricing page even when onboarding is unfinished.
   if (fromPath === '/pricing/retake') return fromPath
-  if (!isOnboardingComplete(profile)) {
+
+  if (!isOnboardingComplete(profile) && !hasInterviewStartedOrBooked(profile, user.email)) {
     return `/onboarding?step=${onboardingResumeStep(profile)}`
   }
 
-  // Returning jobseekers: workspace home (not interview room or one-time report view).
+  // Returning jobseekers: workspace home (not interview room, auth pages, landing, or one-time report view).
   const interviewEntry =
     fromPath === '/interview' ||
     fromPath === '/interview/now' ||
@@ -179,9 +204,12 @@ export function resolveAuthenticatedDestination(
   const oneTimeReport = fromPath === '/dashboard/report'
   if (
     fromPath &&
+    fromPath !== '/' &&
     fromPath !== '/login' &&
     fromPath !== '/signup' &&
+    fromPath !== '/organizations/signup' &&
     fromPath !== '/onboarding' &&
+    !fromPath.startsWith('/onboarding?') &&
     !interviewEntry &&
     !oneTimeReport
   ) {
@@ -256,5 +284,13 @@ export async function reconcileAuthOnAuthPage(options?: {
   const current = getUser()
   if (!current) return { action: 'none' }
   await restoreOnboardingFromServer()
-  return { action: 'redirect', path: resolveAuthenticatedDestination(current) }
+  return {
+    action: 'redirect',
+    path: resolveAuthenticatedDestination(
+      current,
+      undefined,
+      undefined,
+      hasExistingUserLoginSession(current.email) ? { authMode: 'login' } : undefined,
+    ),
+  }
 }

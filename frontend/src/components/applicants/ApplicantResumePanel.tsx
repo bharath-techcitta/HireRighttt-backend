@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { formatPhoneForDisplay, phoneTelHref } from '../../lib/phone'
 import { experienceLabel, interviewProgressLabel, type IndexedApplicant, type PanelTabKey } from '../../lib/applicantSearch'
+import { buildInterviewCompleteQaRows, type QaCategoryTone } from '../../lib/interviewCompleteQa'
 import { CareerIntelligenceDashboard } from '../CareerIntelligenceDashboard'
 import { HrIcon } from '../HrIcon'
 import type { InviteStatus } from '../../lib/vendorApi'
@@ -14,22 +15,23 @@ import sections from './ReportSections.module.css'
 
 export type PanelTab = PanelTabKey
 
-/** Profile is the landing tab; the original resume file and the interview report follow. */
+/** Profile is the landing tab; the original resume file, Report, and Interview details follow. */
 const TABS: { key: PanelTab; label: string }[] = [
   { key: 'profile', label: 'Profile' },
   { key: 'resume', label: 'Resume' },
-  { key: 'report', label: 'Interview report' },
+  { key: 'report', label: 'Report' },
+  { key: 'details', label: 'Interview details' },
 ]
 
+const QUESTIONS_ID = 'applicant-questions-asked'
 const VIDEO_ID = 'applicant-report-video'
 
-/** Date on the interview result, when the API sent one. */
-function interviewRecordDate(result: { date?: string; completedAt?: string; createdAt?: string }): string {
-  const iso = result.completedAt || result.createdAt || result.date
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return ''
-  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
+const QA_TONE_CLASS: Record<QaCategoryTone, string> = {
+  technical: sections.qaBadgeTech,
+  problem: sections.qaBadgeProblem,
+  experience: sections.qaBadgeExperience,
+  communication: sections.qaBadgeComm,
+  neutral: '',
 }
 
 /** In-tab link: scroll the drawer to a report section and move focus to its heading. */
@@ -71,6 +73,13 @@ type Props = {
  * original resume file, and the interview report with the proctoring recording. Owner decision: e-mail, phone, the
  * original file and the full report are shown for every candidate the API returns (it leaves out hidden profiles).
  */
+function initialsOf(name: string): string {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean)
+  if (parts.length === 0) return 'C'
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase()
+}
+
 export function ApplicantResumePanel({
   row,
   terms,
@@ -85,11 +94,15 @@ export function ApplicantResumePanel({
   onNext,
   onInvite,
   onDownload,
-  onOpenFullReport,
+  onOpenFullReport: _onOpenFullReport,
   originalResume = false,
   now: nowProp,
 }: Props) {
   const a = row.applicant
+  const qaRows = useMemo(
+    () => (a.interviewResult ? buildInterviewCompleteQaRows(a.interviewResult) : []),
+    [a.interviewResult],
+  )
   const [now] = useState(() => nowProp ?? Date.now())
   const contactVisible = Boolean(a.candidateEmail)
   // Applications: by e-mail. Candidates: the stored file by user id (the API decides who may open it).
@@ -139,10 +152,6 @@ export function ApplicantResumePanel({
   const downloadDisabled =
     (originalResume ? !a.hasResumeFile && !contactVisible : !contactVisible) || nothingToDownload || busy === 'download'
   const fileName = /\.(pdf|docx?)$/i.test(a.resumeName || '') ? (a.resumeName as string) : 'Original resume'
-  const interviewedOn = a.interviewResult ? interviewRecordDate(a.interviewResult) : ''
-  const interviewScore = a.interviewResult
-    ? Math.round(typeof a.interviewResult.overall === 'number' ? a.interviewResult.overall : (row.score ?? 0))
-    : null
 
   function goTab(next: PanelTab) {
     onTab(next)
@@ -178,38 +187,43 @@ export function ApplicantResumePanel({
           </button>
         </div>
 
-        <div className={styles.panelIdentity}>
-          <div className={styles.panelTitleRow}>
-            <h2 id="applicant-panel-name" ref={headingRef} tabIndex={-1} className={styles.panelName}>
-              {a.candidateName}
-            </h2>
-            <span className={styles.panelScore} title="Overall AI interview score out of 100">
-              {row.score !== null ? (
-                <>
-                  <strong>{Math.round(row.score)}</strong>/100
-                  {showRank ? <span className={styles.panelRank}> · Rank #{a.rank} of {rankTotal}</span> : null}
-                </>
-              ) : progressLabel ? (
-                <span className={styles.inProgressText}>{progressLabel}</span>
-              ) : (
-                <span className={styles.notInterviewed}>Not interviewed</span>
-              )}
-            </span>
+        <div className={styles.panelIdentityRow}>
+          <div className={styles.panelAvatar} aria-hidden="true">
+            {initialsOf(a.candidateName)}
           </div>
-          <p className={styles.panelSub}>
-            {[roleLine, exp, row.headline.location].filter(Boolean).join(' · ')}
-          </p>
-          {invite ? <InviteStatusLine invite={invite} showUrl /> : null}
-          {contactVisible || a.candidatePhone ? (
-            <p className={styles.panelContact} aria-label="Contact" data-testid="panel-contact">
-              {contactVisible ? (
-                <a href={`mailto:${a.candidateEmail}`}>{a.candidateEmail}</a>
-              ) : null}
-              {a.candidatePhone ? (
-                <a href={phoneTelHref(a.candidatePhone)}>{formatPhoneForDisplay(a.candidatePhone)}</a>
-              ) : null}
+          <div className={styles.panelIdentity}>
+            <div className={styles.panelTitleRow}>
+              <h2 id="applicant-panel-name" ref={headingRef} tabIndex={-1} className={styles.panelName}>
+                {a.candidateName}
+              </h2>
+              <span className={styles.panelScore} title="Overall AI interview score out of 100">
+                {row.score !== null ? (
+                  <>
+                    <strong>{Math.round(row.score)}</strong>/100
+                    {showRank ? <span className={styles.panelRank}> · Rank #{a.rank} of {rankTotal}</span> : null}
+                  </>
+                ) : progressLabel ? (
+                  <span className={styles.inProgressText}>{progressLabel}</span>
+                ) : (
+                  <span className={styles.notInterviewed}>Not interviewed</span>
+                )}
+              </span>
+            </div>
+            <p className={styles.panelSub}>
+              {[roleLine, exp, row.headline.location].filter(Boolean).join(' · ')}
             </p>
-          ) : null}
+            {invite ? <InviteStatusLine invite={invite} showUrl /> : null}
+            {contactVisible || a.candidatePhone ? (
+              <p className={styles.panelContact} aria-label="Contact" data-testid="panel-contact">
+                {contactVisible ? (
+                  <a href={`mailto:${a.candidateEmail}`}>{a.candidateEmail}</a>
+                ) : null}
+                {a.candidatePhone ? (
+                  <a href={phoneTelHref(a.candidatePhone)}>{formatPhoneForDisplay(a.candidatePhone)}</a>
+                ) : null}
+              </p>
+            ) : null}
+          </div>
         </div>
 
         <div className={styles.tabs} role="tablist" aria-label={originalResume ? 'Candidate details' : 'Applicant details'}>
@@ -235,24 +249,6 @@ export function ApplicantResumePanel({
       <div className={styles.panelBody} ref={bodyRef}>
         {tab === 'profile' ? (
           <section id="applicant-tabpanel-profile" role="tabpanel" aria-labelledby="applicant-tab-profile" tabIndex={0}>
-            <div className={styles.snap} data-testid="profile-interview">
-              {a.interviewResult ? (
-                <>
-                  <p className={styles.snapEmpty}>
-                    <span>
-                      <strong>{interviewScore}</strong>
-                      <span className={styles.snapMax}>/100</span>
-                      {interviewedOn ? ` · ${interviewedOn}` : ''}
-                    </span>
-                  </p>
-                  <button type="button" className={styles.snapLink} onClick={() => goTab('report')}>
-                    Open report
-                  </button>
-                </>
-              ) : (
-                <p className={styles.snapEmpty}>No interview yet</p>
-              )}
-            </div>
             <ProfileDetails
               row={row}
               terms={terms}
@@ -312,74 +308,14 @@ export function ApplicantResumePanel({
         ) : tab === 'report' ? (
           <section id="applicant-tabpanel-report" role="tabpanel" aria-labelledby="applicant-tab-report" tabIndex={0}>
             {a.interviewResult ? (
-              <>
-                <div className={styles.snap}>
-                  <dl className={styles.snapStats} aria-label="Interview summary">
-                    <div>
-                      <dt>Interview score</dt>
-                      <dd>
-                        {row.score !== null ? (
-                          <>
-                            <strong>{Math.round(row.score)}</strong>
-                            <span className={styles.snapMax}>/100</span>
-                          </>
-                        ) : (
-                          '—'
-                        )}
-                      </dd>
-                    </div>
-                    {originalResume && !showRank ? null : (
-                      <div>
-                        <dt>Rank</dt>
-                        <dd>{showRank ? `#${a.rank} of ${rankTotal}` : '—'}</dd>
-                      </div>
-                    )}
-                    {originalResume && row.fit === null ? null : (
-                      <div>
-                        <dt>Skills fit</dt>
-                        <dd>{row.fit !== null ? `${Math.round(row.fit)}%` : '—'}</dd>
-                      </div>
-                    )}
-                    <div>
-                      <dt>Proctoring</dt>
-                      <dd>
-                        {row.flags > 0 ? (
-                          <span className={styles.flagText}>
-                            <HrIcon name="warning" size={13} /> {row.flags} flag{row.flags === 1 ? '' : 's'}
-                          </span>
-                        ) : (
-                          <span className={styles.cleanText}>No flags</span>
-                        )}
-                      </dd>
-                    </div>
-                  </dl>
-                  <button type="button" className={styles.snapLink} onClick={onOpenFullReport}>
-                    Open the full report and recording <HrIcon name="arrow-up-right" size={13} />
-                  </button>
-                </div>
-                <nav className={sections.jump} aria-label="On this tab">
-                  <span className={sections.jumpLabel}>Jump to</span>
-                  <button type="button" className={sections.jumpLink} onClick={() => jumpTo(VIDEO_ID)}>
-                    Interview video
-                  </button>
-                </nav>
-                <CareerIntelligenceDashboard
-                  embedded
-                  result={a.interviewResult}
-                  candidateName={a.candidateName}
-                  candidateRole={a.role || a.jobTitle}
-                  candidateExperience={exp || a.experienceYears}
-                  skills={row.skills}
-                />
-                <InterviewVideoSection
-                  sessionId={a.interviewResult.sessionId}
-                  candidateEmail={contactVisible ? a.candidateEmail : null}
-                  candidateName={a.candidateName}
-                  logs={a.interviewResult.integrity?.logs}
-                  proctoring={a.interviewResult.integrity?.proctoring}
-                  headingId={VIDEO_ID}
-                />
-              </>
+              <CareerIntelligenceDashboard
+                embedded
+                result={a.interviewResult}
+                candidateName={a.candidateName}
+                candidateRole={a.role || a.jobTitle}
+                candidateExperience={exp || a.experienceYears}
+                skills={row.skills}
+              />
             ) : (
               <div className={styles.resumeEmpty} data-testid="report-empty">
                 <span className={styles.resumeEmptyIcon} aria-hidden="true">
@@ -390,6 +326,107 @@ export function ApplicantResumePanel({
                   {contactVisible
                     ? 'Send an interview link and the report appears here once they finish.'
                     : 'The report appears here once they finish an AI interview.'}
+                </p>
+                {contactVisible ? (
+                  <button
+                    type="button"
+                    className={`${styles.actBtn} ${styles.actPrimary}`}
+                    onClick={onInvite}
+                    disabled={busy === 'invite'}
+                  >
+                    <HrIcon name="message" size={14} /> {busy === 'invite' ? 'Sending…' : 'Invite to interview'}
+                  </button>
+                ) : null}
+              </div>
+            )}
+          </section>
+        ) : tab === 'details' ? (
+          <section id="applicant-tabpanel-details" role="tabpanel" aria-labelledby="applicant-tab-details" tabIndex={0}>
+            {a.interviewResult ? (
+              <>
+                <nav className={sections.jump} aria-label="On this tab">
+                  <span className={sections.jumpLabel}>Jump to</span>
+                  <button type="button" className={sections.jumpLink} onClick={() => jumpTo(QUESTIONS_ID)}>
+                    Questions asked
+                  </button>
+                  <button type="button" className={sections.jumpLink} onClick={() => jumpTo(VIDEO_ID)}>
+                    Interview video
+                  </button>
+                </nav>
+
+                <section className={sections.block} aria-labelledby={QUESTIONS_ID} data-testid="questions-asked-section">
+                  <div className={sections.blockHead}>
+                    <h3 id={QUESTIONS_ID} tabIndex={-1} className={sections.blockTitle}>
+                      Questions &amp; answers
+                    </h3>
+                    <span className={sections.blockMeta}>
+                      {qaRows.length} {qaRows.length === 1 ? 'question' : 'questions'}
+                    </span>
+                  </div>
+
+                  {qaRows.length === 0 ? (
+                    <p className={sections.empty}>No questions recorded for this interview session.</p>
+                  ) : (
+                    <div className={sections.qaTableWrap}>
+                      <table className={sections.qaTable}>
+                        <thead>
+                          <tr>
+                            <th scope="col">Category</th>
+                            <th scope="col">Questions Asked</th>
+                            <th scope="col">Answered</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {qaRows.map((row) => (
+                            <tr key={row.index}>
+                              <td data-label="Category" className={sections.qaCatCell}>
+                                <span
+                                  className={[sections.qaBadge, QA_TONE_CLASS[row.categoryTone]].filter(Boolean).join(' ')}
+                                >
+                                  {row.category}
+                                </span>
+                              </td>
+                              <td data-label="Questions Asked" className={sections.qaQuestionCell}>
+                                <span className={sections.qaNum}>Q{row.index}</span>
+                                <span>{row.question}</span>
+                              </td>
+                              <td
+                                data-label="Answered"
+                                className={
+                                  row.answered
+                                    ? sections.qaAnswerCell
+                                    : `${sections.qaAnswerCell} ${sections.qaUnanswered}`
+                                }
+                              >
+                                {row.answer}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+
+                <InterviewVideoSection
+                  sessionId={a.interviewResult.sessionId}
+                  candidateEmail={contactVisible ? a.candidateEmail : null}
+                  candidateName={a.candidateName}
+                  logs={a.interviewResult.integrity?.logs}
+                  proctoring={a.interviewResult.integrity?.proctoring}
+                  headingId={VIDEO_ID}
+                />
+              </>
+            ) : (
+              <div className={styles.resumeEmpty} data-testid="details-empty">
+                <span className={styles.resumeEmptyIcon} aria-hidden="true">
+                  <HrIcon name="mic" size={22} />
+                </span>
+                <h3 className={styles.resumeEmptyTitle}>No interview yet</h3>
+                <p>
+                  {contactVisible
+                    ? 'Send an interview link and the questions & video appear here once they finish.'
+                    : 'Questions asked and interview video appear here once they finish an AI interview.'}
                 </p>
                 {contactVisible ? (
                   <button

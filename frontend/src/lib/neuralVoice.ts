@@ -18,11 +18,15 @@ import { apiFetch } from './api'
 import { SPEECH_WATCHDOG_MARGIN_MS } from './speech'
 
 const SAMPLE_RATE = 24_000
-/** Wait this long for the first audio before giving up and using the device voice (was 6 s). */
+/** Wait this long for the first audio during initial probe before fallback. */
 export const FIRST_AUDIO_TIMEOUT_MS = 2_500
-/** After a failed start, skip the neural voice for this long (it was 60 s: a single blip cost minutes of robot voice). */
+/** Generous first-audio budget once the lobby has confirmed the neural voice works (handles Render latency). */
+export const ACTIVE_NEURAL_FIRST_AUDIO_TIMEOUT_MS = 8_000
+/** Stream stall guard while multi-chunk audio is still actively downloading. */
+export const STREAM_STALL_TIMEOUT_MS = 7_000
+/** After a failed start during probing, skip neural probes briefly. */
 export const REST_AFTER_FAILURE_MS = 20_000
-/** While on the device voice, try the neural voice again in the background at most this often. */
+/** Background probe interval constant (retained for compatibility; active sessions stay voice-locked). */
 export const NEURAL_PROBE_INTERVAL_MS = 30_000
 /** Pause before the lobby's one retry of a failed first clip. */
 const LOBBY_RETRY_PAUSE_MS = 600
@@ -41,12 +45,10 @@ let masterGain: GainNode | null = null
 /** Side tap on the master gain (no output): the interviewer avatar reads the voice's loudness from it. */
 let levelAnalyser: AnalyserNode | null = null
 let levelData: Float32Array<ArrayBuffer> | null = null
+let freqData: Uint8Array<ArrayBuffer> | null = null
 
 export type NeuralVoicePath = 'unknown' | 'neural' | 'device'
 let voicePath: NeuralVoicePath = 'unknown'
-/** The lobby's acknowledgement lines: fetched again (pinned) when the neural voice comes back. */
-let decisionLines: readonly string[] = []
-let nextProbeAt = 0
 
 export function neuralVoicePath(): NeuralVoicePath {
   return voicePath
@@ -56,8 +58,6 @@ export function neuralVoicePath(): NeuralVoicePath {
 export function resetNeuralVoiceState(): void {
   voicePath = 'unknown'
   restUntil = 0
-  decisionLines = []
-  nextProbeAt = 0
   clearNeuralSpeechCache({ keepPinned: false })
   voiceSession = null
 }
@@ -84,6 +84,7 @@ function audioContext(): AudioContext {
   masterGain = null
   levelAnalyser = null
   levelData = null
+  freqData = null
   return sharedContext
 }
 
@@ -101,12 +102,92 @@ function output(ctx: AudioContext): AudioNode {
       levelAnalyser.smoothingTimeConstant = 0
       masterGain.connect(levelAnalyser)
       levelData = new Float32Array(levelAnalyser.fftSize)
+      freqData =
+        typeof levelAnalyser.frequencyBinCount === 'number' && levelAnalyser.frequencyBinCount > 0
+          ? new Uint8Array(levelAnalyser.frequencyBinCount)
+          : null
     } catch {
       levelAnalyser = null
       levelData = null
+      freqData = null
     }
   }
   return masterGain
+}
+
+export type SpeechVisemeMetrics = { rms: number; open: number; wide: number; round: number }
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return value <= 0 ? 0 : value >= 1 ? 1 : value
+}
+
+function computeRms(samples: Float32Array): number {
+  if (!samples || samples.length === 0) return 0
+  let sum = 0
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = samples[i]
+    sum += s * s
+  }
+  const rms = Math.sqrt(sum / samples.length)
+  return Number.isFinite(rms) ? rms : 0
+}
+
+function rmsAttenuation(rms: number): number {
+  if (!Number.isFinite(rms) || rms <= 0.002) return 0
+  if (rms >= 0.01) return 1
+  const t = (rms - 0.002) / 0.008
+  return t * t
+}
+
+function bandEnergy(freqData: Uint8Array, binHz: number, lowHz: number, highHz: number): number {
+  const n = freqData.length
+  if (n === 0 || !Number.isFinite(binHz) || binHz <= 0) return 0
+  const start = Math.max(0, Math.round(lowHz / binHz))
+  if (start >= n) return 0
+  const end = Math.min(n - 1, Math.max(start, Math.round(highHz / binHz)))
+  let sum = 0
+  let peak = 0
+  const count = end - start + 1
+  for (let i = start; i <= end; i += 1) {
+    const raw = freqData[i]
+    const v = raw > 0 ? (raw >= 255 ? 1 : raw / 255) : 0
+    sum += v
+    if (v > peak) peak = v
+  }
+  const avg = sum / count
+  return clamp01((0.45 * avg + 0.55 * peak) * 1.3)
+}
+
+/**
+ * Pure zero-allocation formant viseme extractor from time-domain + FFT magnitude bins.
+ * Combines vowel F1 jaw opening (280-900 Hz), front/spread F2+consonant (1100-2800 Hz),
+ * and back-vowel/fundamental (120-550 Hz) vs upper-band contrast so wide and round naturally oppose.
+ */
+export function computeFormantMetrics(
+  timeData: Float32Array,
+  freqData: Uint8Array,
+  sampleRate: number,
+): SpeechVisemeMetrics {
+  const rms = computeRms(timeData)
+  const gate = rmsAttenuation(rms)
+  if (gate === 0 || !freqData || freqData.length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) {
+    return { rms, open: 0, wide: 0, round: 0 }
+  }
+  const binHz = sampleRate / (freqData.length * 2)
+  const f1 = bandEnergy(freqData, binHz, 280, 900)
+  const f2 = bandEnergy(freqData, binHz, 1100, 2800)
+  const low = bandEnergy(freqData, binHz, 120, 550)
+
+  const lowRatio = low / (low + f2 + 0.05)
+  const roundRaw = clamp01(low * clamp01((lowRatio - 0.32) / 0.43))
+  const wideRaw = clamp01(f2 * (1 - roundRaw * 0.85))
+  return {
+    rms,
+    open: clamp01(f1 * gate),
+    wide: clamp01(wideRaw * gate),
+    round: clamp01(roundRaw * gate),
+  }
 }
 
 /**
@@ -120,9 +201,38 @@ export function neuralSpeechLevel(): number | null {
   } catch {
     return null
   }
-  let sum = 0
-  for (let i = 0; i < levelData.length; i += 1) sum += levelData[i] * levelData[i]
-  return Math.sqrt(sum / levelData.length)
+  return computeRms(levelData)
+}
+
+/**
+ * Real-time formant + loudness viseme metrics while the neural voice is playing, or `null` when idle.
+ * Reuses preallocated `levelData` and `freqData` buffers (zero per-frame heap allocations).
+ */
+export function neuralSpeechMetrics(): SpeechVisemeMetrics | null {
+  if (!active || !activeStarted || !levelAnalyser || !levelData) return null
+  try {
+    levelAnalyser.getFloatTimeDomainData(levelData)
+  } catch {
+    return null
+  }
+  if (freqData && freqData.length > 0 && typeof levelAnalyser.getByteFrequencyData === 'function') {
+    try {
+      levelAnalyser.getByteFrequencyData(freqData)
+      const sampleRate = sharedContext?.sampleRate || SAMPLE_RATE
+      return computeFormantMetrics(levelData, freqData, sampleRate)
+    } catch {
+      // Fall through to RMS-only metrics if the analyser does not support frequency reads.
+    }
+  }
+  const rms = computeRms(levelData)
+  const gate = rmsAttenuation(rms)
+  const openFromRms = rms < 0.01 ? 0 : clamp01(Math.sqrt(Math.min(1, (rms - 0.01) / 0.15)))
+  return {
+    rms,
+    open: clamp01(openFromRms * gate),
+    wide: 0.25 * gate,
+    round: 0.15 * gate,
+  }
 }
 
 function setGain(value: number): void {
@@ -241,8 +351,8 @@ function clipKey(text: string, session: string | null = voiceSession): string {
 }
 
 /**
- * The interview session (and so the interviewer's voice) for every request from now on. Lines already downloaded
- * for the lobby (pinned) in another voice are fetched again in this one; nothing in flight is aborted.
+ * The interview session whose persona voice the server uses (POST /api/interview/tts). Since all sessions use Ava's
+ * Erinome voice, pinned lobby clips are moved directly to the new session key instead of re-fetching identical audio.
  */
 export function setNeuralVoiceSession(sessionId: string | null): void {
   const next = sessionId || null
@@ -251,6 +361,13 @@ export function setNeuralVoiceSession(sessionId: string | null): void {
   const prefix = `${next ?? ''}|`
   const pinned = [...clips.values()].filter((c) => c.pinned && !c.failed && !c.key.startsWith(prefix))
   for (const clip of pinned) {
+    const targetKey = clipKey(clip.text, next)
+    if (!clips.has(targetKey)) {
+      clips.delete(clip.key)
+      clip.key = targetKey
+      clips.set(targetKey, clip)
+      continue
+    }
     if (!isNeuralVoiceEnabled()) break
     startClip(clip.text, true)
   }
@@ -395,11 +512,10 @@ function startClip(text: string, pinned = false): Clip {
       if (!clip.chunks.length) throw new Error('tts empty')
       trimTrailingSilence(clip.chunks)
       clip.done = true
-      if (voicePath === 'device' && neuralSupported()) recoverNeuralVoice()
     } catch {
       clip.failed = true
       // A failed clip is never served from the cache; the next request for this text tries again.
-      if (clips.get(key) === clip) clips.delete(key)
+      if (clips.get(clip.key) === clip) clips.delete(clip.key)
     } finally {
       wake(clip)
     }
@@ -430,10 +546,7 @@ function waitForClip(clip: Clip, timeoutMs: number | null, stop: Set<() => void>
  * Does nothing when the neural voice is off or resting.
  */
 export function prefetchNeuralSpeech(text: string, options: { pinned?: boolean } = {}): void {
-  if (!isNeuralVoiceEnabled()) {
-    probeNeuralVoice(text)
-    return
-  }
+  if (!isNeuralVoiceEnabled()) return
   for (const part of splitTextForTts(text)) startClip(part, Boolean(options.pinned))
 }
 
@@ -480,28 +593,15 @@ export function neuralSpeechCacheSize(): number {
  * to prefetch is downloaded in the background. If it arrives, the neural voice is back for the following lines
  * (a probe never plays and never delays anything).
  */
-function probeNeuralVoice(text: string): void {
-  if (voicePath !== 'device' || !neuralSupported() || Date.now() < nextProbeAt) return
-  nextProbeAt = Date.now() + NEURAL_PROBE_INTERVAL_MS
-  const [part] = splitTextForTts(text)
-  if (part) startClip(part)
-}
-
-/** A clip downloaded while on the device voice: the neural voice works again. */
-function recoverNeuralVoice(): void {
-  voicePath = 'neural'
-  restUntil = 0
-  for (const line of decisionLines) startClip(line, true)
-}
-
 export async function chooseNeuralVoicePath(lines: readonly string[], timeoutMs = 8_000): Promise<NeuralVoicePath> {
-  decisionLines = [...lines]
   if (voicePath === 'neural') {
     // Already decided (a retake): just make sure the clips are back in memory.
     for (const line of lines) startClip(line, true)
     return voicePath
   }
-  if (voicePath !== 'unknown') return voicePath
+  if (voicePath !== 'unknown') {
+    return voicePath
+  }
   if (!neuralSupported()) {
     voicePath = 'device'
     return voicePath
@@ -523,7 +623,6 @@ export async function chooseNeuralVoicePath(lines: readonly string[], timeoutMs 
   if (!clip.done) {
     if (!clip.failed) evictClip(clip.key)
     voicePath = 'device'
-    nextProbeAt = Date.now() + NEURAL_PROBE_INTERVAL_MS
     return voicePath
   }
   voicePath = 'neural'
@@ -617,15 +716,16 @@ export async function speakNeural(text: string, callbacks: Callbacks = {}): Prom
     release()
     callbacks.onEnd?.()
   }
-  // One timer: scheduled end (nextTime - currentTime) plus margin, or last progress plus margin when nothing is queued.
+  // One timer: scheduled end (nextTime - currentTime) plus margin, or generous stream stall guard while downloading.
   const armWatchdog = () => {
     if (!started || cancelled || ended) return
     clearWatchdog()
     const scheduledMs = Math.max(0, (nextTime - ctx.currentTime) * 1000)
+    const stallBudget = streamDone ? SPEECH_WATCHDOG_MARGIN_MS : STREAM_STALL_TIMEOUT_MS
     const delay =
       scheduledMs > 0
-        ? scheduledMs + SPEECH_WATCHDOG_MARGIN_MS
-        : Math.max(0, lastProgressAt + SPEECH_WATCHDOG_MARGIN_MS - Date.now())
+        ? scheduledMs + stallBudget
+        : Math.max(0, lastProgressAt + stallBudget - Date.now())
     watchdog = window.setTimeout(() => {
       watchdog = undefined
       if (!cancelled && !ended) finish()
@@ -672,18 +772,20 @@ export async function speakNeural(text: string, callbacks: Callbacks = {}): Prom
     callbacks.onStart?.()
   }
 
-  const firstAudioDeadline = Date.now() + FIRST_AUDIO_TIMEOUT_MS
+  const deadlineBudget =
+    voicePath === 'neural' ? ACTIVE_NEURAL_FIRST_AUDIO_TIMEOUT_MS : FIRST_AUDIO_TIMEOUT_MS
+  const firstAudioDeadline = Date.now() + deadlineBudget
 
   try {
     if (ctx.state === 'suspended') await ctx.resume().catch(() => undefined)
+    // Start downloading all sentence chunks up front so multi-part questions play seamlessly without pauses.
+    for (const part of parts) startClip(part)
     for (let p = 0; p < parts.length; p += 1) {
       if (cancelled || ended) return started
       const clip = startClip(parts[p])
       clip.users += 1
       clip.lastUsed = Date.now()
       used.push(clip)
-      // The next part downloads while this one plays.
-      if (p + 1 < parts.length) startClip(parts[p + 1])
       let index = 0
       for (;;) {
         if (cancelled || ended) return started
@@ -717,7 +819,7 @@ export async function speakNeural(text: string, callbacks: Callbacks = {}): Prom
   } catch {
     if (cancelled) return started
     if (!started) {
-      restUntil = Date.now() + REST_AFTER_FAILURE_MS
+      restUntil = Date.now() + (voicePath === 'neural' ? 2_000 : REST_AFTER_FAILURE_MS)
       if (active === handle) active = null
       handle.cancel()
       return false

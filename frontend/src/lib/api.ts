@@ -247,21 +247,44 @@ async function request(path: string, options: ApiFetchOptions = {}) {
 const ME_CACHE_MS = 4_000
 let meInFlight: { token: string | null; promise: Promise<any> } | null = null
 let meCache: { token: string | null; at: number; data: any } | null = null
+let meLiteInFlight: { token: string | null; promise: Promise<any> } | null = null
+let meLiteCache: { token: string | null; at: number; data: any } | null = null
 
 export function invalidateMeCache() {
   meCache = null
   meInFlight = null
+  meLiteCache = null
+  meLiteInFlight = null
   // Shared GET answers (jobs, alerts, mail status) may be stale after a write or an account switch.
   clearRequestCache()
 }
 
-export async function apiMe() {
+export async function apiMe(opts?: { lite?: boolean }) {
   const token = getApiToken()
-  if (meCache && meCache.token === token && Date.now() - meCache.at < ME_CACHE_MS) return meCache.data
+  const now = Date.now()
+  if (meCache && meCache.token === token && now - meCache.at < ME_CACHE_MS) return meCache.data
+  if (opts?.lite) {
+    if (meLiteCache && meLiteCache.token === token && now - meLiteCache.at < ME_CACHE_MS) {
+      return meLiteCache.data
+    }
+    if (meInFlight && meInFlight.token === token) return meInFlight.promise
+    if (meLiteInFlight && meLiteInFlight.token === token) return meLiteInFlight.promise
+    const promise = request('/api/me?lite=1')
+      .then((data) => {
+        meLiteCache = { token, at: Date.now(), data }
+        return data
+      })
+      .finally(() => {
+        if (meLiteInFlight?.promise === promise) meLiteInFlight = null
+      })
+    meLiteInFlight = { token, promise }
+    return promise
+  }
   if (meInFlight && meInFlight.token === token) return meInFlight.promise
   const promise = request('/api/me')
     .then((data) => {
       meCache = { token, at: Date.now(), data }
+      meLiteCache = { token, at: Date.now(), data }
       return data
     })
     .finally(() => {
@@ -370,6 +393,174 @@ export type ApiUser = {
   companyName?: string
   phone?: string
   primaryOrganizationId?: string
+  isAdmin?: boolean
+  mustChangePassword?: boolean
+}
+
+export type OrganizationRequestRecord = {
+  id: string
+  name: string
+  companyName: string
+  email: string
+  phone?: string
+  teamSize?: string
+  notes?: string
+  status: 'pending' | 'provisioned' | 'rejected'
+  adminRead?: boolean
+  createdAt: string
+  provisionedAt?: string
+  provisionedBy?: string
+}
+
+export type AdminContactRecord = {
+  id: string
+  type: 'demo' | 'support' | 'complaint'
+  status?: 'new' | 'in_review' | 'resolved'
+  adminRead?: boolean
+  name: string
+  email: string
+  message: string
+  createdAt: string
+  updatedAt?: string
+}
+
+export type OrganizationPermissions = {
+  canCreateJobs: boolean
+  canInviteCandidates: boolean
+  canRunAiInterviews: boolean
+  canViewReports: boolean
+  canManageTeam: boolean
+}
+
+export type AdminOrganizationRecord = {
+  id: string
+  name: string
+  slug: string
+  billingEmail: string
+  status: 'active' | 'suspended'
+  memberCount: number
+  permissions: OrganizationPermissions
+  createdAt: string
+  updatedAt?: string
+}
+
+export type AdminOverviewResponse = {
+  organizationRequests: OrganizationRequestRecord[]
+  contactRequests: AdminContactRecord[]
+  organizations?: AdminOrganizationRecord[]
+  organizationsCount: number
+  pendingRequestsCount: number
+  openContactsCount: number
+}
+
+export async function apiRequestOrganizationAccess(payload: {
+  name: string
+  companyName: string
+  email: string
+  phone?: string
+  teamSize?: string
+  notes?: string
+}): Promise<{ ok: boolean; request: OrganizationRequestRecord }> {
+  return (await request('/api/organizations/request', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })) as { ok: boolean; request: OrganizationRequestRecord }
+}
+
+export async function apiAdminOverview(): Promise<AdminOverviewResponse> {
+  return (await request('/api/admin/overview')) as AdminOverviewResponse
+}
+
+export async function apiAdminProvisionOrganization(payload: {
+  requestId?: string
+  email?: string
+  name?: string
+  companyName?: string
+  phone?: string
+  tempPassword?: string
+}): Promise<{
+  ok: boolean
+  email: string
+  companyName: string
+  tempPassword: string
+  emailSent: boolean
+  request?: OrganizationRequestRecord
+}> {
+  return (await request('/api/admin/organizations/provision', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })) as {
+    ok: boolean
+    email: string
+    companyName: string
+    tempPassword: string
+    emailSent: boolean
+    request?: OrganizationRequestRecord
+  }
+}
+
+export async function apiAdminRejectOrganization(requestId: string): Promise<{ ok: boolean }> {
+  return (await request('/api/admin/organizations/reject', {
+    method: 'POST',
+    body: JSON.stringify({ requestId }),
+  })) as { ok: boolean }
+}
+
+export async function apiAdminUpdateOrganizationPermissions(payload: {
+  organizationId: string
+  status?: 'active' | 'suspended'
+  permissions?: Partial<OrganizationPermissions>
+}): Promise<{ ok: boolean; organization: AdminOrganizationRecord }> {
+  return (await request('/api/admin/organizations/permissions', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })) as { ok: boolean; organization: AdminOrganizationRecord }
+}
+
+export async function apiAdminDeleteOrganization(
+  organizationId: string,
+): Promise<{ ok: boolean; deletedId: string }> {
+  return (await request('/api/admin/organizations/delete', {
+    method: 'POST',
+    body: JSON.stringify({ organizationId }),
+  })) as { ok: boolean; deletedId: string }
+}
+
+export async function apiAdminUpdateContactStatus(
+  id: string,
+  status: 'new' | 'in_review' | 'resolved',
+  adminRead?: boolean,
+): Promise<{ ok: boolean; contact: AdminContactRecord }> {
+  return (await request('/api/admin/contacts/status', {
+    method: 'POST',
+    body: JSON.stringify(adminRead !== undefined ? { id, status, adminRead } : { id, status }),
+  })) as { ok: boolean; contact: AdminContactRecord }
+}
+
+export async function apiAdminDeleteOrganizationRequest(
+  requestId: string,
+): Promise<{ ok: boolean; deletedId: string }> {
+  return (await request('/api/admin/organizations/request/delete', {
+    method: 'POST',
+    body: JSON.stringify({ requestId }),
+  })) as { ok: boolean; deletedId: string }
+}
+
+export async function apiAdminDeleteContact(id: string): Promise<{ ok: boolean; deletedId: string }> {
+  return (await request('/api/admin/contacts/delete', {
+    method: 'POST',
+    body: JSON.stringify({ id }),
+  })) as { ok: boolean; deletedId: string }
+}
+
+export async function apiAdminMarkNotificationsRead(payload: {
+  ids?: string[]
+  all?: boolean
+}): Promise<{ ok: boolean; updated: number }> {
+  return (await request('/api/admin/notifications/read', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })) as { ok: boolean; updated: number }
 }
 
 /** Emails a single-use reset link. The server answers the same way whether or not the account exists. */
@@ -382,10 +573,14 @@ export async function apiRequestPasswordReset(email: string): Promise<string> {
 }
 
 /** Signed-in password change. The server signs out other sessions and returns a new token for this one. */
-export async function apiChangePassword(currentPassword: string, newPassword: string): Promise<string> {
+export async function apiChangePassword(
+  currentPassword: string | undefined,
+  newPassword: string,
+): Promise<string> {
+  const payload = currentPassword ? { currentPassword, newPassword } : { newPassword }
   const data = await request('/api/password/change', {
     method: 'POST',
-    body: JSON.stringify({ currentPassword, newPassword }),
+    body: JSON.stringify(payload),
   })
   markCookieSession()
   return String(data.message || 'Password updated.')

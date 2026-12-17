@@ -3,7 +3,9 @@ import { fetchMailStatus } from '../lib/api'
 import { useNavigate } from 'react-router-dom'
 import type { ProfileFormData } from '../data/wizard'
 import { beginImmediateInterview } from '../lib/interviewTestMode'
-import { getInterviewResult, getProfile } from '../lib/store'
+import { evaluateInterviewReadiness } from '../lib/interviewReadiness'
+import { getInterviewResult, getProfile, getUser } from '../lib/store'
+import { chooseGeminiSttPath } from '../lib/geminiStt'
 import { moonshineStt } from '../lib/moonshineStt'
 import { interviewDurationMinutes } from '../lib/interviewDuration'
 import { resolveInterviewJobContext } from '../lib/pendingJobApply'
@@ -63,9 +65,15 @@ export function AiInterviewStep({ data, onChange }: AiInterviewStepProps) {
   const [selectedDate, setSelectedDate] = useState(initial.date)
   const [selectedSlot, setSelectedSlot] = useState<string | null>(initial.slot)
   const [month, setMonth] = useState(new Date(initial.date.getFullYear(), initial.date.getMonth(), 1))
-  // The candidate can start the interview from this step: warm the speech-to-text model now.
+  // The candidate can start the interview from this step: check Gemini STT and only preload local WASM if unavailable.
   useEffect(() => {
-    moonshineStt.preloadWhenIdle(1500)
+    let active = true
+    void chooseGeminiSttPath().then((path) => {
+      if (active && path !== 'gemini') moonshineStt.preloadWhenIdle(1500)
+    })
+    return () => {
+      active = false
+    }
   }, [])
   useEffect(() => {
     let cancelled = false
@@ -99,21 +107,43 @@ export function AiInterviewStep({ data, onChange }: AiInterviewStepProps) {
     // Keep the chosen time on the new day when it is still in the future; otherwise ask for a new time.
     book(date, appointment(date, selectedSlot).getTime() >= Date.now() + MIN_LEAD_MS ? selectedSlot : null)
   }
+  const readiness = evaluateInterviewReadiness({
+    profile: { ...data, completedSteps: getProfile()?.completedSteps ?? 0 },
+    user: getUser(),
+  })
+  const hasResume = readiness.ready || readiness.reason === 'incomplete_onboarding'
+  const [blockMessage, setBlockMessage] = useState('')
+
   function launchLiveInterview() {
+    if (!readiness.ready) {
+      setBlockMessage(readiness.message)
+      return
+    }
     const existing = getInterviewResult()
     if (existing) sessionStorage.setItem('hireright.previousScore', String(existing.overall))
-    beginImmediateInterview(navigate)
+    beginImmediateInterview(navigate, { returnToWizard: false, replace: true })
   }
-
-  const hasResume = Boolean(data.resumeFile || getProfile()?.resumeName)
 
   return (
     <div className={styles.stack}>
+      {!readiness.ready ? (
+        <div className="ds-alert ds-alert--warning" role="alert">
+          <p>{blockMessage || readiness.message}</p>
+          <button
+            type="button"
+            className={styles.nowBtn}
+            onClick={() => navigate('/onboarding?step=1')}
+          >
+            Upload resume &amp; complete onboarding
+          </button>
+        </div>
+      ) : null}
+
       <div className={styles.intro}>
         <span className={styles.calendarIcon}><Icon kind="calendar" /></span>
         <div>
           <p className={styles.introTitle}>
-            {hasResume ? 'Your resume is uploaded.' : 'Let’s get your AI interview scheduled.'}
+            {hasResume ? 'Your resume is uploaded.' : 'Upload your resume in Step 1 first.'}
           </p>
           <p className={styles.introSub}>Book your {minutes}-minute AI interview. Choose a time that works best for you.</p>
         </div>
@@ -126,7 +156,7 @@ export function AiInterviewStep({ data, onChange }: AiInterviewStepProps) {
             Ready right now? Skip scheduling and start your {minutes}-minute live AI interview immediately.
           </p>
         </div>
-        <button type="button" className={styles.nowBtn} onClick={launchLiveInterview}>
+        <button type="button" className={styles.nowBtn} onClick={launchLiveInterview} disabled={!readiness.ready}>
           <span className={styles.nowBtnIcon} aria-hidden="true">
             <svg viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.5v9l7-4.5-7-4.5Z" /></svg>
           </span>

@@ -18,8 +18,8 @@ import {
   isSpeechSynthesisSupported,
   applyInterviewerSession,
   clearSpeechCache,
+  describeRecognitionError,
   looksLikeEchoOf,
-  usingNeuralVoice,
   duckSpeech,
   prefetchSpeech,
   prepareInterviewVoice,
@@ -32,7 +32,6 @@ import {
   ACK_LINES,
   MOVE_ON_LINE,
   NEXT_QUESTION_FAILED_MESSAGE,
-  advanceAfterAnswer,
   answerToSend,
   mergeLateWords,
   nextPrefetchText,
@@ -48,6 +47,12 @@ import {
   preloadFaceTracker,
   type FaceTrackStatus,
 } from '../lib/faceTracker'
+import {
+  evaluateFaceFraming,
+  faceFramingKey,
+  INITIAL_FACE_FRAMING,
+  type FaceFramingResult,
+} from '../lib/faceFramingGuide'
 import { LipActivityTracker } from '../lib/lipActivity'
 import { useActiveInterviewer, useShownInterviewer } from '../lib/interviewerPersona'
 import { InterviewProctorEngine } from '../lib/interviewProctorEngine'
@@ -61,10 +66,11 @@ import {
   scoreInterviewRemote,
   type IntegritySnapshot,
   RETAKE_PAYMENT_REQUIRED_ERROR,
+  RESUME_REQUIRED_ERROR,
+  ONBOARDING_INCOMPLETE_ERROR,
   INTERVIEW_BOOKED_ERROR,
   InterviewBookedError,
   fetchInterviewBooking,
-  recordInterviewAnswer,
 } from '../lib/interviewAgentClient'
 import { buildInterviewConsent, type InterviewConsent } from '../lib/interviewConsent'
 import { InterviewRecorder } from '../lib/interviewRecorder'
@@ -73,6 +79,7 @@ import {
   inviteAccessFromStored,
   isImmediateInterviewAllowed,
   msUntilSlotOpens,
+  readInviteInterviewContext,
   readStoredInterviewInvite,
   storeBookingLock,
 } from '../lib/interviewInviteGate'
@@ -82,6 +89,8 @@ import {
   candidateFullName,
   getInterviewResult,
   getProfile,
+  getUser,
+  isLoggedIn,
   saveInterviewResult,
   type InterviewResult,
 } from '../lib/store'
@@ -89,26 +98,40 @@ import {
   MAX_ADAPTIVE_QUESTIONS,
   fetchNextAdaptiveQuestion,
   isDeferredAdaptiveQuestion,
-  isPreloadedInterviewQuestion,
   isEndInterviewCommand,
+  isPreloadedInterviewQuestion,
 } from '../lib/adaptiveInterview'
+import {
+  clearAnswerOutbox,
+  enqueueInterviewAnswer,
+  flushInterviewAnswerOutbox,
+  getQueuedAnswersMap,
+} from '../lib/interviewAnswerOutbox'
 import {
   collectInterviewPairs,
   hasSubstantiveInterviewProgress,
 } from '../lib/interviewFinish'
 import { ensureApiSession } from '../lib/apiSession'
+import { pullProfileFromApi } from '../lib/apiSync'
+import { evaluateInterviewReadiness, hasValidResumeForInterview } from '../lib/interviewReadiness'
 import {
   goToCandidateDashboardAfterInterview,
   goToInterviewReportAfterCompletion,
   leaveInterviewRoom,
   markCandidateOnboardingCompleteAfterInterview,
+  markInterviewStartedFlag,
   PENDING_REPORT_UPLOAD_KEY,
 } from '../lib/completeOnboardingAfterInterview'
 import type { MoonshineVadSttController } from '../lib/moonshineVadStt'
 import { shouldStickToWebSpeechFallback } from '../lib/interviewSttFallback'
 import { moonshineStt, type MoonshineStatus } from '../lib/moonshineStt'
 import {
-  isLobbyLocalSttReady,
+  chooseGeminiSttPath,
+  isGeminiSttEnabled,
+  resetGeminiSttState,
+} from '../lib/geminiStt'
+import {
+  isLobbySttReady,
   JOIN_STT_WAIT_WITH_WEB_SPEECH_MS,
   LOBBY_STT_WAIT_CAP_MS,
   lobbyEnterButtonLabel,
@@ -138,6 +161,9 @@ import { startInterviewFinishJob } from '../lib/interviewFinishJob'
 import { clearPendingJob, resolveInterviewJobContext } from '../lib/pendingJobApply'
 import { interviewDurationMinutes, isInterviewOverBudget } from '../lib/interviewDuration'
 import { HrIcon } from '../components/HrIcon'
+import { measureRoomNoiseFloor } from '../lib/micCalibration'
+import { clearAnswerDraft, loadAnswerDraft, saveAnswerDraft } from '../lib/answerDraftStore'
+import { enqueuePendingRecording } from '../lib/recordingUploadQueue'
 import { InterviewerAvatar } from '../components/interview/InterviewerAvatar'
 import { MicLevelMeter } from '../components/interview/MicLevelMeter'
 import { avatarStateFromRoom } from '../components/interview/interviewerAvatarState'
@@ -155,17 +181,19 @@ import { easeOut } from '../motion/variants'
 import styles from './InterviewPage.module.css'
 import {
   MIN_ANSWER_CHARS,
+  MIN_ANSWER_WORDS,
+  countWords,
   ENDING_COUNTDOWN_LABEL,
   SILENCE_NUDGE_PROMPT,
   SILENCE_NUDGE_SPOKEN,
   CONTINUE_NUDGE_SPOKEN,
   TIME_LEFT_NUDGE_PROMPT,
-  saveAnswerBeforeAdvance,
   type AdvanceReason,
   CAPTURE_STUCK_MS,
   answerClockRunning,
   answerTickWakeAt,
   decideAnswerTick,
+  effectiveLastSpeechAt,
   isClosingQuestionAt,
   isClosingStatement,
   stripEchoOfQuestion,
@@ -173,6 +201,13 @@ import {
   TRANSCRIPT_JOIN_MS,
   NO_ANSWER_GRACE_MS,
 } from '../lib/answerTiming'
+import {
+  canInterruptSpeechWithCandidate,
+  effectiveAnswerSttPhase,
+  shouldResumeListeningInsteadOfSubmitting,
+  shouldSpeakMidTurnNudge,
+  shouldSuppressNoAnswerAdvance,
+} from '../lib/answerCompletionGate'
 
 /** Silero VAD + onnxruntime-web JS (~300 KB) load only once the mic stream is ready, not with the page. */
 const createMoonshineVadSttController: typeof import('../lib/moonshineVadStt').createMoonshineVadSttController = async (
@@ -188,17 +223,26 @@ const createMoonshineVadSttController: typeof import('../lib/moonshineVadStt').c
   }
 }
 
+const createAudioStreamSttController: typeof import('../lib/audioStreamStt').createAudioStreamSttController = async (
+  handlers,
+) => {
+  try {
+    const mod = await import('../lib/audioStreamStt')
+    return await mod.createAudioStreamSttController(handlers)
+  } catch (err) {
+    handlers.onError?.(err instanceof Error ? err.message : 'Streaming voice capture unavailable.')
+    return null
+  }
+}
+
 type Stage = 'setup' | 'interview' | 'analyzing' | 'results'
 
 /** Review events (camera / lockdown marks) are sent at most this often, and only when they changed. */
 const REVIEW_SYNC_INTERVAL_MS = 20_000
 /** Speech that starts this soon after a spoken answer was submitted is appended to that answer. */
 const CARRY_OVER_MS = 3_000
-/** Said when a live follow-up question is still being written this long after the answer was saved. */
-const NEXT_QUESTION_BRIDGE_AFTER_MS = 2_500
-const NEXT_QUESTION_BRIDGE_LINE = 'Let me think of a good follow-up on that.'
 /** "Leave now" waits this long for an answer that is still being transcribed. */
-const LEAVE_TRANSCRIPT_JOIN_MS = 4_000
+const LEAVE_TRANSCRIPT_JOIN_MS = 8_000
 /** Shown when speech was heard but could not be made out. */
 const DIDNT_CATCH_THAT = 'Sorry, I didn’t catch that — could you say it again?'
 /** Automatic save retries before the candidate is asked to press Retry. */
@@ -252,8 +296,24 @@ export function InterviewPage() {
   const interviewerName = interviewer.name
   /** The lobby shows the interviewer's name only once the session has chosen one (never a name that then changes). */
   const knownInterviewer = useActiveInterviewer()
-  const profile = useMemo(() => getProfile(), [])
+  const [liveProfile, setLiveProfile] = useState(() => getProfile())
+  const profile = liveProfile
   const profileSkills = profile?.skills ?? []
+  const inviteContextResume = useMemo(() => readInviteInterviewContext()?.resumeText, [])
+  const [syncingReadinessProfile, setSyncingReadinessProfile] = useState(() =>
+    Boolean(isLoggedIn() && getUser() && !hasValidResumeForInterview(getProfile(), readInviteInterviewContext()?.resumeText)),
+  )
+  const interviewReadiness = useMemo(
+    () =>
+      evaluateInterviewReadiness({
+        profile,
+        user: getUser(),
+        inviteResumeText: inviteContextResume,
+      }),
+    [profile, inviteContextResume],
+  )
+  const readinessRedirect = interviewReadiness.ready ? '/onboarding?step=1' : interviewReadiness.redirectTo
+  const readinessHasResume = hasValidResumeForInterview(profile, inviteContextResume)
 
   // The job this interview is for: the apply page / invite, or a job link carried through sign-up or log-in
   // (pendingJobApply) so its JD is preloaded instead of a generic resume interview.
@@ -298,7 +358,12 @@ export function InterviewPage() {
     const update = () => {
       // Any sign of the candidate after the warning cancels the countdown (the skip rule restarts its 15 s).
       const lastSign = Math.max(lastSpeechAtRef.current, lastActivityAtRef.current)
-      if (lastSign > skipWarnedAt || draftRef.current.trim()) {
+      if (
+        lastSign > skipWarnedAt ||
+        draftRef.current.trim() ||
+        sttPhaseRef.current !== 'idle' ||
+        moonshineVadRef.current?.isSpeaking()
+      ) {
         setSkipCountdown(null)
         return
       }
@@ -321,6 +386,7 @@ export function InterviewPage() {
   const [streamReady, setStreamReady] = useState(false)
   const [deviceError, setDeviceError] = useState('')
   const [retakePaymentRequired, setRetakePaymentRequired] = useState(false)
+  const [readinessBlocked, setReadinessBlocked] = useState(false)
   const [skipCamera, setSkipCamera] = useState(false)
   const [showTypeFallback, setShowTypeFallback] = useState(false)
   const [mediaBusy, setMediaBusy] = useState(false)
@@ -336,6 +402,8 @@ export function InterviewPage() {
   const [startRetryable, setStartRetryable] = useState(false)
   /** Offline / reconnected notice inside the interview room. */
   const [connectionNotice, setConnectionNotice] = useState('')
+  const calibratedFloorRef = useRef(0)
+  const [roomNoiseNotice, setRoomNoiseNotice] = useState('')
   const [jobDetailsOpen, setJobDetailsOpen] = useState(false)
   const lobbyVoicePrepRef = useRef(false)
   const [sttPhase, setSttPhase] = useState<'idle' | 'capturing' | 'transcribing'>('idle')
@@ -393,7 +461,7 @@ export function InterviewPage() {
       answersRef.current = next
       finish(next, true, detail.message)
     },
-    // finish/stopAllSpeech are stable enough for interview lifecycle
+    // finish reads live state via questionsRef/historyRef
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   )
@@ -446,7 +514,7 @@ export function InterviewPage() {
   }, [stage, handleInterviewRoomViolation])
 
   useEffect(() => {
-    void ensureApiSession()
+    authReadyPromiseRef.current = ensureApiSession().catch(() => false)
   }, [])
 
   /** Bumped when a booked slot arrives from the server (a new tab / device has no copy in sessionStorage). */
@@ -500,6 +568,10 @@ export function InterviewPage() {
   /** Latest status from every tick (state only follows visible changes). */
   const faceStatusRef = useRef<FaceTrackStatus>(INITIAL_FACE_STATUS)
   const faceStatusKeyRef = useRef('')
+  const [faceFraming, setFaceFraming] = useState<FaceFramingResult>(INITIAL_FACE_FRAMING)
+  const faceFramingKeyRef = useRef('')
+  const framingAlignedSinceRef = useRef<number | null>(null)
+  const [framingStable, setFramingStable] = useState(false)
   const [interviewBanned, setInterviewBanned] = useState(false)
   const [banMessage, setBanMessage] = useState('')
   const [isRecording, setIsRecording] = useState(false)
@@ -543,6 +615,17 @@ export function InterviewPage() {
   )
 
   const sessionIdRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    const sid = sessionIdRef.current
+    if (!sid || stage !== 'interview') return
+    if (draft.trim()) {
+      saveAnswerDraft(sid, current, draft)
+      return
+    }
+    const restored = loadAnswerDraft(sid, current)
+    if (restored.trim()) setDraft(restored)
+  }, [draft, current, stage])
   const varietySeedRef = useRef<string>('')
   const totalTurnsRef = useRef(MAX_ADAPTIVE_QUESTIONS)
   const integrityRef = useRef<IntegritySnapshot>({
@@ -583,6 +666,7 @@ export function InterviewPage() {
   const proctorStoppedRef = useRef(false)
   const multiBanRef = useRef(0)
   const currentRef = useRef(0)
+  currentRef.current = current
   /** Live question list. The 400ms tick must not close over `questions` from the render that started the interval. */
   const questionsRef = useRef(questions)
   questionsRef.current = questions
@@ -595,14 +679,23 @@ export function InterviewPage() {
   const draftRef = useRef('')
   const recognitionRef = useRef<SpeechRecognition | null>(null)
   const moonshineVadRef = useRef<MoonshineVadSttController | null>(null)
+  const batchFallbackStarterRef = useRef<(() => Promise<void>) | null>(null)
+  const vadAudioContextRef = useRef<AudioContext | null>(null)
   const lobbySttSnapshotRef = useRef<LobbySttSnapshot>({
     moonshineStatus: 'idle',
     vadReady: false,
+    geminiSttReady: false,
   })
   const [moonshineVadReady, setMoonshineVadReady] = useState(false)
   const [moonshineInitFailed, setMoonshineInitFailed] = useState(false)
   const [sttStatus, setSttStatus] = useState<MoonshineStatus>(() => moonshineStt.getState().status)
-  /** Moonshine path: idle | capturing (Silero) | transcribing (local WASM). Web Speech fallback when init fails. */
+  const [geminiSttReady, setGeminiSttReady] = useState(false)
+  const geminiSttReadyRef = useRef(false)
+  const geminiTransientMissesRef = useRef(0)
+  const questionStartedAtRef = useRef(0)
+  const turnGenRef = useRef(0)
+  const segmentMetaRef = useRef(new Map<number, { echoLine: string; turnGen: number }>())
+  /** VAD + Gemini STT (same environment as Gemini TTS) with Moonshine WASM & Web Speech fallback. */
   const baseDraftRef = useRef('')
   const transcriptCommittedRef = useRef('')
   const streamRef = useRef<MediaStream | null>(null)
@@ -653,7 +746,7 @@ export function InterviewPage() {
   /** Skip: drop late transcript segments until the next question clears this. */
   const ignoreTranscriptRef = useRef(false)
   const listeningRef = useRef(false)
-  const submitAnswerRef = useRef<(reason?: AdvanceReason) => void>(() => {})
+  const submitAnswerRef = useRef<(reason?: AdvanceReason) => void>(() => { })
   /** When the "Moving on… keep talking to continue" countdown started (0 = not running). */
   const countdownStartedAtRef = useRef(0)
   const [endingCountdown, setEndingCountdown] = useState(false)
@@ -674,15 +767,18 @@ export function InterviewPage() {
   /** Answers the server confirmed, by question index (never overwritten with an empty one, B1). */
   const savedAnswersRef = useRef<Map<number, string>>(new Map())
   /** Re-runs the answer loop now (new speech, a phase change, the answer window opening). */
-  const tickKickRef = useRef<() => void>(() => {})
+  const tickKickRef = useRef<() => void>(() => { })
   /** The in-flight live next-question request (aborted when the interview ends). */
   const nextAbortRef = useRef<AbortController | null>(null)
   const voicePathPrepRef = useRef(false)
+  const voicePathPromiseRef = useRef<Promise<unknown> | null>(null)
+  const authReadyPromiseRef = useRef<Promise<boolean>>(Promise.resolve(false))
 
   const sttReadyRef = useRef(false)
   /** When Moonshine/VAD misses a segment, keep using browser speech for the rest of the session. */
   const webSpeechFallbackRef = useRef(false)
   const [webSpeechFallback, setWebSpeechFallback] = useState(false)
+  const [sttRetryNonce, setSttRetryNonce] = useState(0)
 
   function markWebSpeechFallback() {
     if (webSpeechFallbackRef.current) return
@@ -690,12 +786,19 @@ export function InterviewPage() {
     setWebSpeechFallback(true)
   }
 
+  function resetWebSpeechFallback() {
+    webSpeechFallbackRef.current = false
+    setWebSpeechFallback(false)
+    geminiTransientMissesRef.current = 0
+  }
+
   const question = questions[current]
   const webSpeechSupported = isSpeechRecognitionSupported()
   const moonshineSttReady = sttStatus === 'ready'
+  const sttBackendReady = geminiSttReady || moonshineSttReady
   const useSileroMoonshineStt =
     moonshineVadReady &&
-    moonshineSttReady &&
+    sttBackendReady &&
     !moonshineInitFailed &&
     !webSpeechFallback
   const speechSupported = useSileroMoonshineStt || webSpeechSupported
@@ -703,6 +806,7 @@ export function InterviewPage() {
     streamReady &&
     !moonshineInitFailed &&
     !webSpeechFallback &&
+    !geminiSttReady &&
     sttStatus !== 'error' &&
     (!moonshineVadReady || sttStatus === 'downloading' || sttStatus === 'idle')
   const ttsSupported = isSpeechSynthesisSupported()
@@ -751,22 +855,40 @@ export function InterviewPage() {
   }, [listening])
 
   useEffect(() => {
-    moonshineStt.preloadNow()
-    return moonshineStt.subscribe((s) => {
-      sttReadyRef.current = s.status === 'ready'
+    let active = true
+    const unsub = moonshineStt.subscribe((s) => {
+      sttReadyRef.current = geminiSttReadyRef.current || s.status === 'ready'
       setSttStatus(s.status) // progress ticks do not re-render the page
-      if (s.status === 'error' && stageRef.current === 'interview') {
+      if (s.status === 'error' && !geminiSttReadyRef.current && stageRef.current === 'interview') {
         markWebSpeechFallback()
       }
     })
+    void chooseGeminiSttPath().then((path) => {
+      if (!active) return
+      const ready = path === 'gemini'
+      geminiSttReadyRef.current = ready
+      setGeminiSttReady(ready)
+      if (ready) {
+        sttReadyRef.current = true
+      } else if (path === 'unavailable') {
+        moonshineStt.preloadNow()
+      } else {
+        moonshineStt.preloadWhenIdle(3000)
+      }
+    })
+    return () => {
+      active = false
+      unsub()
+    }
   }, [])
 
   useEffect(() => {
     lobbySttSnapshotRef.current = {
       moonshineStatus: sttStatus,
       vadReady: moonshineVadReady,
+      geminiSttReady,
     }
-  }, [sttStatus, moonshineVadReady])
+  }, [sttStatus, moonshineVadReady, geminiSttReady])
 
   useEffect(() => {
     if (stage !== 'results' || !result || !sessionIdRef.current) return
@@ -784,7 +906,9 @@ export function InterviewPage() {
     }
   }, [stage, result])
 
-  const applyTranscriptSegmentRef = useRef<(text: string, captureEndedAt?: number) => void>(() => {})
+  const applyTranscriptSegmentRef = useRef<
+    (text: string, captureEndedAt?: number, captureStartedAt?: number) => void
+  >(() => { })
 
   /** The rest of the answer just submitted (it continued after a pause): append it there and save it again. */
   function appendToPreviousAnswer(words: string) {
@@ -800,35 +924,57 @@ export function InterviewPage() {
       historyRef.current = historyRef.current.map((h, i) => (i === carry.index ? { ...h, answer: combined } : h))
     }
     savedAnswersRef.current.set(carry.index, combined)
-    void recordInterviewAnswer({
-      sessionId: sessionIdRef.current,
-      questionIndex: carry.index,
-      question: carry.question,
-      answer: combined,
-      advanceReason: 'voice-complete',
-    }).catch(() => undefined)
+    if (isServerInterviewSession(sessionIdRef.current)) {
+      enqueueInterviewAnswer({
+        sessionId: sessionIdRef.current,
+        questionIndex: carry.index,
+        question: carry.question,
+        answer: combined,
+        advanceReason: 'voice-complete',
+      })
+    }
   }
 
   function inCarryOverWindow(startedAt: number): boolean {
     const carry = carryOverRef.current
-    return Boolean(carry && currentRef.current === carry.index + 1 && startedAt > 0 && startedAt <= carry.until)
+    if (!carry || currentRef.current !== carry.index + 1 || !(startedAt > 0)) return false
+    // Prior-turn carryover only includes speech started before leaving that turn, or once the new question has opened (and never during Ava's ack).
+    const movedAt = carry.until - CARRY_OVER_MS
+    if ((questionStartedAtRef.current === 0 || speakingKindRef.current === 'ack') && startedAt >= movedAt) {
+      return false
+    }
+    if (questionStartedAtRef.current > 0 && startedAt >= questionStartedAtRef.current) return false
+    return startedAt <= carry.until
   }
 
-  applyTranscriptSegmentRef.current = (raw: string, captureEndedAt?: number) => {
-    if (ignoreTranscriptRef.current) return
+  applyTranscriptSegmentRef.current = (raw: string, captureEndedAt?: number, captureStartedAt?: number) => {
+    geminiTransientMissesRef.current = 0
+    const meta = typeof captureStartedAt === 'number' ? segmentMetaRef.current.get(captureStartedAt) : undefined
+    if (typeof captureStartedAt === 'number') segmentMetaRef.current.delete(captureStartedAt)
+    const segStartedAt = typeof captureStartedAt === 'number' ? captureStartedAt : segmentStartedAtRef.current
+    const segEchoLine = meta?.echoLine ?? segmentEchoLineRef.current
+    const segTurnGen = meta?.turnGen ?? turnGenRef.current
+    if (ignoreTranscriptRef.current && segTurnGen === turnGenRef.current) return
     const questionText = questionsRef.current[currentRef.current]?.text || spokenLineRef.current
     const segment = stripEchoOfQuestion(raw.trim(), questionText)
     // A final that is only the tail of Ava's question is not an answer.
     if (!segment) return
-    // Speech that began within a few seconds of the last answer being submitted is the rest of that answer
+    // Always run speaker-echo & noise checks before carryover so Ava's ack/question bleed never appends into the prior turn.
+    if (segEchoLine && looksLikeEchoOf(segment, segEchoLine)) {
+      console.info('[interview] ignored the interviewer’s voice picked up by the microphone:', segment.slice(0, 80))
+      return
+    }
+    const speaking = speakingKindRef.current
+    const gateOn = speaking === 'question' || speaking === 'nudge' || speaking === 'ack'
+    if (gateOn && classifySpokenSegment(segment, spokenLineRef.current) !== 'clear') return
+    // Speech that began before/during the brief transition of the last answer is the rest of that answer
     // (a long thinking pause), not an interruption or the answer to the new question.
-    if (inCarryOverWindow(segmentStartedAtRef.current)) {
+    if (inCarryOverWindow(segStartedAt)) {
       appendToPreviousAnswer(segment)
       return
     }
-    // The interviewer's own question coming back through laptop speakers (garbled by the recogniser) is not an answer.
-    if (segmentEchoLineRef.current && looksLikeEchoOf(segment, segmentEchoLineRef.current)) {
-      console.info('[interview] ignored the interviewer’s voice picked up by the microphone:', segment.slice(0, 80))
+    // Delayed transcript from a previous question closed manually / skipped / timed out: do not bleed into the next one.
+    if (segTurnGen !== turnGenRef.current) {
       return
     }
     // Lips never moved while a voice was heard (face clearly visible): possibly another person. The words are kept
@@ -836,19 +982,15 @@ export function InterviewPage() {
     if (
       !skipCamera &&
       typeof captureEndedAt === 'number' &&
-      lipRef.current.segmentVerdict(segmentStartedAtRef.current, captureEndedAt) === 'not-candidate'
+      lipRef.current.segmentVerdict(segStartedAt, captureEndedAt) === 'not-candidate'
     ) {
       const origin = interviewStartedAtRef.current
       reviewRef.current.recordVoiceWithoutLips(
-        Math.max(0, (segmentStartedAtRef.current - origin) / 1000),
+        Math.max(0, (segStartedAt - origin) / 1000),
         Math.max(0, (captureEndedAt - origin) / 1000),
       )
       integrityRef.current.logs = reviewRef.current.events
     }
-
-    const speaking = speakingKindRef.current
-    const gateOn = speaking === 'question' || speaking === 'nudge' || speaking === 'ack'
-    if (gateOn && classifySpokenSegment(segment, spokenLineRef.current) !== 'clear') return
     // B7: the answer is already being sent. Hold these words; they come back only if the question stays.
     if (routeTranscriptSegment(answerTakenRef.current) === 'late') {
       lateWordsRef.current = mergeLateWords(lateWordsRef.current, segment)
@@ -860,26 +1002,28 @@ export function InterviewPage() {
     transcriptCommittedRef.current = line
     setDraft(line)
     draftRef.current = line
-    // Stamp the capture-end recorded before transcription, not the time the text is written.
-    if (typeof captureEndedAt === 'number') lastSpeechAtRef.current = captureEndedAt
-    if (speaking === 'question') handleBargeIn()
+    // Always anchor capture-end timestamp so every accepted transcript unlocks silence auto-advance.
+    const endedAt = typeof captureEndedAt === 'number' && captureEndedAt > 0 ? captureEndedAt : Date.now()
+    lastSpeechAtRef.current = effectiveLastSpeechAt(endedAt, Date.now())
+    noAnswerSkipTriggeredRef.current = false
+    nudgeEndedAtRef.current = 0
+    setSkipWarnedAt(0)
+    if (canInterruptSpeechWithCandidate(speaking)) handleBargeIn()
     tickKickRef.current()
   }
 
   /** VAD-level barge-in (no transcript needed): duck Ava at ~0.3 s of candidate speech, stop her at ~0.5 s. */
   function handleVadBargeIn(action: 'duck' | 'stop' | 'release') {
-    if (speakingKindRef.current !== 'question' || !aiSpeakingRef.current) {
+    if (!canInterruptSpeechWithCandidate(speakingKindRef.current) || !aiSpeakingRef.current) {
       if (action === 'release') restoreSpeech()
       return
     }
     // The candidate is finishing the previous answer: never duck or stop the new question for that.
     if (inCarryOverWindow(segmentStartedAtRef.current || Date.now())) return
     if (action === 'stop') {
-      // Sound alone is not proof the candidate is talking: laptop speakers feed the interviewer's own voice back into
-      // the microphone (it cut them off mid-question in testing, with both voices). A voice-level stop needs the
-      // camera to see the candidate's lips moving; otherwise the interviewer stays quieter (ducked) and a finished,
-      // non-echo sentence interrupts instead (applyTranscriptSegment).
-      if (!usingNeuralVoice() || !lipRef.current.moving(Date.now())) return
+      // With camera on & a tracked face, require lip movement to shield laptop speakers against echo;
+      // when camera is skipped (or face is unavailable), sustained candidate speech still interrupts cleanly.
+      if (!skipCamera && faceStatusRef.current.faceCount > 0 && !lipRef.current.moving(Date.now())) return
     }
     if (action === 'duck') duckSpeech()
     else if (action === 'release') restoreSpeech()
@@ -893,22 +1037,40 @@ export function InterviewPage() {
       return
     }
     let cancelled = false
+    let switching = false
     setMoonshineVadReady(false)
     setMoonshineInitFailed(false)
-    void createMoonshineVadSttController({
+
+    const baseHandlers: import('../lib/moonshineVadStt').MoonshineVadSttHandlers = {
       getStream: () => streamRef.current,
+      getAudioContext: () => ensureVadAudioContext(),
       isAiSpeaking: () => aiSpeakingRef.current,
-      onSpeechStart: () => {
-        const now = Date.now()
+      preferGeminiStt: () => geminiSttReadyRef.current,
+      allowLocalSttFallback: () => moonshineStt.getState().status === 'ready',
+      getTranscriptionContext: () => ({
+        role,
+        question: questionsRef.current[currentRef.current]?.text || '',
+        skills: targetJobRaw?.primarySkills?.length ? targetJobRaw.primarySkills : profileSkills,
+      }),
+      onSpeechStart: (startedAt?: number) => {
+        const now = typeof startedAt === 'number' && startedAt > 0 ? startedAt : Date.now()
         segmentStartedAtRef.current = now
         // Only speech that begins while the interviewer is audible can be their voice through the speakers. Speech
         // that starts after they stop is the candidate's, even when it repeats the question's wording.
-        segmentEchoLineRef.current = aiSpeakingRef.current
+        const echoLine = aiSpeakingRef.current
           ? spokenLineRef.current || questionsRef.current[currentRef.current]?.text || ''
           : ''
+        segmentEchoLineRef.current = echoLine
+        segmentMetaRef.current.set(now, { echoLine, turnGen: turnGenRef.current })
+        if (segmentMetaRef.current.size > 20) {
+          const oldest = segmentMetaRef.current.keys().next().value
+          if (typeof oldest === 'number') segmentMetaRef.current.delete(oldest)
+        }
       },
       onSpeechCaptureStart: () => {
         if (sttPhaseRef.current !== 'transcribing') markSttPhase('capturing')
+        setSkipWarnedAt(0)
+        tickKickRef.current()
       },
       onSpeechMisfire: () => {
         if (sttPhaseRef.current === 'capturing') markSttPhase('idle')
@@ -918,10 +1080,11 @@ export function InterviewPage() {
       // so the answer can never end mid-sentence.
       onTranscribing: (active) =>
         markSttPhase(active ? 'transcribing' : moonshineVadRef.current?.isSpeaking() ? 'capturing' : 'idle'),
-      onSegmentText: (text, captureEndedAt) => applyTranscriptSegmentRef.current(text, captureEndedAt),
+      onSegmentText: (text, captureEndedAt, captureStartedAt) =>
+        applyTranscriptSegmentRef.current(text, captureEndedAt, captureStartedAt),
       onError: (message) => {
         console.warn('[moonshine-vad-stt]', message)
-        setSttPhase('idle')
+        markSttPhase('idle')
       },
       onVoiceActivity: (endedAt) => {
         lastActivityAtRef.current = Math.max(lastActivityAtRef.current, endedAt)
@@ -929,13 +1092,34 @@ export function InterviewPage() {
       },
       onTranscriptionMiss: (reason) => {
         if (!shouldStickToWebSpeechFallback(reason)) {
-          // Speech was heard but nothing usable came back: ask them to repeat, rather than later claiming silence.
-          if (!draftRef.current.trim() && !aiSpeakingRef.current && stageRef.current === 'interview') {
-            setNoAnswerNotice(DIDNT_CATCH_THAT)
-            window.setTimeout(() => setNoAnswerNotice((n) => (n === DIDNT_CATCH_THAT ? '' : n)), 5000)
+          const lower = reason.toLowerCase()
+          if (
+            lower.includes('temporarily') ||
+            lower.includes('rate limited') ||
+            lower.includes('retrying') ||
+            lower.includes('network error') ||
+            lower.includes('session expired')
+          ) {
+            geminiTransientMissesRef.current += 1
+            moonshineStt.preloadNow()
+            if (geminiTransientMissesRef.current < 3) {
+              if (!draftRef.current.trim() && !aiSpeakingRef.current && stageRef.current === 'interview') {
+                setNoAnswerNotice(DIDNT_CATCH_THAT)
+                window.setTimeout(() => setNoAnswerNotice((n) => (n === DIDNT_CATCH_THAT ? '' : n)), 5000)
+              }
+              return
+            }
+          } else {
+            // Speech was heard but nothing usable came back: ask them to repeat, rather than later claiming silence.
+            if (!draftRef.current.trim() && !aiSpeakingRef.current && stageRef.current === 'interview') {
+              setNoAnswerNotice(DIDNT_CATCH_THAT)
+              window.setTimeout(() => setNoAnswerNotice((n) => (n === DIDNT_CATCH_THAT ? '' : n)), 5000)
+            }
+            return
           }
-          return
         }
+        // Start warming local Moonshine in background if Gemini STT was unavailable.
+        moonshineStt.preloadNow()
         setDeviceError(
           `${reason} You can type your answer below or keep speaking.`,
         )
@@ -952,31 +1136,140 @@ export function InterviewPage() {
           }
         }
       },
-    }).then((controller) => {
-      if (cancelled) {
-        void controller?.dispose()
-        return
+    }
+
+    const startBatchFallback = async () => {
+      if (cancelled || switching) return
+      switching = true
+      batchFallbackStarterRef.current = null
+      // Warm on-device Moonshine WASM in the background in case Tier 2/3 cloud STT also goes down.
+      moonshineStt.preloadNow()
+      try {
+        const prev = moonshineVadRef.current
+        moonshineVadRef.current = null
+        setMoonshineVadReady(false)
+        await prev?.dispose().catch(() => undefined)
+        if (cancelled) return
+        const controller = await createMoonshineVadSttController(baseHandlers)
+        if (cancelled) {
+          void controller?.dispose()
+          return
+        }
+        moonshineVadRef.current = controller
+        const ok = Boolean(controller)
+        setMoonshineVadReady(ok)
+        setMoonshineInitFailed(!ok)
+        if (!ok && webSpeechSupported && stageRef.current === 'interview' && micOnRef.current) {
+          markWebSpeechFallback()
+          startWebSpeechListening()
+          return
+        }
+        if (
+          ok &&
+          stageRef.current === 'interview' &&
+          micOnRef.current &&
+          !finishingRef.current &&
+          !advancingRef.current &&
+          (!aiSpeakingRef.current || speakingKindRef.current === 'question')
+        ) {
+          void controller?.start()
+        }
+      } finally {
+        switching = false
       }
-      moonshineVadRef.current = controller
-      const ok = Boolean(controller)
-      setMoonshineVadReady(ok)
-      setMoonshineInitFailed(!ok)
-    })
+    }
+
+    void (async () => {
+      await authReadyPromiseRef.current.catch(() => false)
+      if (cancelled) return
+      if (isGeminiSttEnabled()) {
+        const streamCtrl = await createAudioStreamSttController({
+          ...baseHandlers,
+          getCalibratedNoiseFloor: () => calibratedFloorRef.current,
+          onInterimText: (text) => {
+            const cleaned = stripEchoOfQuestion(text.trim(), spokenLineRef.current)
+            if (!cleaned) return
+            const activeSpeaking = speakingKindRef.current
+            if (
+              activeSpeaking &&
+              (looksLikeEchoOf(cleaned, spokenLineRef.current) ||
+                classifySpokenSegment(cleaned, spokenLineRef.current) !== 'clear')
+            ) {
+              return
+            }
+            const now = Date.now()
+            lastActivityAtRef.current = Math.max(lastActivityAtRef.current, now)
+            setSkipWarnedAt(0)
+            // Only extend speech timestamps / capturing phase while the local audio stream is actively capturing;
+            // a trailing interim arriving right after flush/turn_complete must not lock sttPhase in 'capturing'.
+            if (moonshineVadRef.current?.isSpeaking()) {
+              lastSpeechAtRef.current = Math.max(lastSpeechAtRef.current, now)
+              if (sttPhaseRef.current === 'idle') markSttPhase('capturing')
+            }
+            const words = cleaned.split(/\s+/).filter(Boolean).length
+            if (
+              aiSpeakingRef.current &&
+              canInterruptSpeechWithCandidate(activeSpeaking) &&
+              words >= 2 &&
+              !inCarryOverWindow(segmentStartedAtRef.current || now)
+            ) {
+              handleBargeIn()
+            }
+            tickKickRef.current()
+          },
+          onFallbackNeeded: () => {
+            void startBatchFallback()
+          },
+        })
+        if (cancelled) {
+          void streamCtrl?.dispose()
+          return
+        }
+        if (streamCtrl) {
+          batchFallbackStarterRef.current = startBatchFallback
+          moonshineVadRef.current = streamCtrl
+          geminiSttReadyRef.current = true
+          sttReadyRef.current = true
+          setGeminiSttReady(true)
+          setMoonshineVadReady(true)
+          setMoonshineInitFailed(false)
+          if (
+            stageRef.current === 'interview' &&
+            micOnRef.current &&
+            !finishingRef.current &&
+            !advancingRef.current &&
+            (!aiSpeakingRef.current || speakingKindRef.current === 'question')
+          ) {
+            void streamCtrl.start()
+          }
+          return
+        }
+      }
+      await startBatchFallback()
+    })()
+
     return () => {
       cancelled = true
+      batchFallbackStarterRef.current = null
       setMoonshineVadReady(false)
       setMoonshineInitFailed(false)
       void moonshineVadRef.current?.dispose()
       moonshineVadRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [streamReady])
+  }, [streamReady, sttRetryNonce])
 
   // Face tracking for the lobby and the whole interview. One model (FaceTracker) at ~3 Hz feeds the on-screen
   // status, the review-event log and the proctoring engine. React state only changes when what the candidate sees
   // changes, so typing and speech are never competing with a re-render every tick.
   useEffect(() => {
-    if (stage === 'setup' && (skipCamera || !streamReady)) return
+    if (stage === 'setup' && (skipCamera || !streamReady)) {
+      framingAlignedSinceRef.current = null
+      setFramingStable(false)
+      setFaceFraming(INITIAL_FACE_FRAMING)
+      faceFramingKeyRef.current = ''
+      return
+    }
     if (stage === 'analyzing' || stage === 'results') return
     const tracker = new FaceTracker()
     faceTrackerRef.current = tracker
@@ -993,6 +1286,27 @@ export function InterviewPage() {
       if (key !== faceStatusKeyRef.current) {
         faceStatusKeyRef.current = key
         setFaceStatus(status)
+      }
+
+      if (stageRef.current === 'setup') {
+        const framing = evaluateFaceFraming(status, tracker.lastObservation)
+        const fKey = faceFramingKey(framing)
+        if (fKey !== faceFramingKeyRef.current) {
+          faceFramingKeyRef.current = fKey
+          setFaceFraming(framing)
+        }
+        if (framing.aligned) {
+          const now = Date.now()
+          if (framingAlignedSinceRef.current === null) {
+            framingAlignedSinceRef.current = now
+          }
+          if (now - framingAlignedSinceRef.current >= 450) {
+            setFramingStable(true)
+          }
+        } else {
+          framingAlignedSinceRef.current = null
+          setFramingStable(false)
+        }
       }
 
       if (stageRef.current === 'interview') {
@@ -1097,17 +1411,35 @@ export function InterviewPage() {
     if (changed) tickKickRef.current()
   }
 
+  function ensureVadAudioContext(): AudioContext | undefined {
+    if (typeof window === 'undefined') return undefined
+    const existing = vadAudioContextRef.current
+    if (existing && existing.state !== 'closed') return existing
+    const Ctor =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!Ctor) return undefined
+    try {
+      vadAudioContextRef.current = new Ctor()
+      return vadAudioContextRef.current
+    } catch {
+      return undefined
+    }
+  }
+
   function stopListening() {
     void moonshineVadRef.current?.stop()
+    const prev = recognitionRef.current
+    recognitionRef.current = null
     try {
-      recognitionRef.current?.stop()
+      prev?.stop()
     } catch {
       // ignore
     }
-    recognitionRef.current = null
     setListening(false)
     listeningRef.current = false
-    markSttPhase('idle')
+    if (!moonshineVadRef.current?.transcribeInFlight() || ignoreTranscriptRef.current) {
+      markSttPhase('idle')
+    }
   }
 
   function stopAllSpeech() {
@@ -1125,6 +1457,10 @@ export function InterviewPage() {
       stopAllSpeech()
       stopTracks()
       nextAbortRef.current?.abort()
+      if (vadAudioContextRef.current && vadAudioContextRef.current.state !== 'closed') {
+        void vadAudioContextRef.current.close().catch(() => undefined)
+        vadAudioContextRef.current = null
+      }
       // Pinned clips (acknowledgements) survive: React's development double-mount runs this cleanup once at start,
       // and aborting them there made every local interview fall back to the device voice.
       clearSpeechCache({ keepPinned: true })
@@ -1164,6 +1500,10 @@ export function InterviewPage() {
       setCamOn(true)
       setMicOn(true)
       attachStream(lobbyVideoRef.current)
+      void measureRoomNoiseFloor(stream, 1200).then((res) => {
+        calibratedFloorRef.current = res.noiseFloor
+        setRoomNoiseNotice(res.label)
+      })
     } catch {
       setDeviceError(
         'Camera or microphone blocked. Allow access in your browser, or continue without camera.',
@@ -1209,7 +1549,8 @@ export function InterviewPage() {
   }
 
   function handleBargeIn() {
-    if (speakingKindRef.current !== 'question') return
+    const prevKind = speakingKindRef.current
+    if (!canInterruptSpeechWithCandidate(prevKind)) return
     if (!aiSpeakingRef.current) return
     const now = Date.now()
     if (now - bargeCooldownRef.current < 400) return
@@ -1220,20 +1561,28 @@ export function InterviewPage() {
     setAiSpeaking(false)
     aiSpeakingRef.current = false
     listenAfterTtsRef.current = true
-    // The candidate spoke over the question: their answer window (and the answer clock) starts now.
-    if (!answerWindowStartedAtRef.current) answerWindowStartedAtRef.current = Date.now()
-    // Her question's onEnd will not fire after a cancel: prefetch what she says next from here instead.
-    const nextLine = nextPrefetchText(questionsRef.current, currentRef.current, firstName)
-    if (nextLine) prefetchSpeech(nextLine)
+    nudgeMutedUntilRef.current = 0
+    if (prevKind === 'nudge') {
+      noAnswerSkipTriggeredRef.current = false
+      nudgeEndedAtRef.current = 0
+      setSkipWarnedAt(0)
+      setNoAnswerNotice('')
+    } else {
+      // The candidate spoke over the question: their answer window (and the answer clock) starts now.
+      if (!answerWindowStartedAtRef.current) answerWindowStartedAtRef.current = Date.now()
+      // Her question's onEnd will not fire after a cancel: prefetch what she says next from here instead.
+      const nextLine = nextPrefetchText(questionsRef.current, currentRef.current, firstName)
+      if (nextLine) prefetchSpeech(nextLine)
+    }
     tickKickRef.current()
   }
 
   function shouldUseMoonshineVad(): boolean {
     return Boolean(
       moonshineVadRef.current &&
-        sttReadyRef.current &&
-        !moonshineInitFailed &&
-        !webSpeechFallbackRef.current,
+      (geminiSttReadyRef.current || sttReadyRef.current) &&
+      !moonshineInitFailed &&
+      !webSpeechFallbackRef.current,
     )
   }
 
@@ -1241,8 +1590,9 @@ export function InterviewPage() {
     const recognition = getSpeechRecognition()
     if (!recognition) return
     configureInterviewRecognition(recognition)
+    let fatalRecognitionError = false
     recognition.onresult = (event: SpeechRecognitionEvent) => {
-      if (ignoreTranscriptRef.current) return
+      if (recognitionRef.current !== recognition || ignoreTranscriptRef.current) return
       let finalChunk = ''
       let interimChunk = ''
       for (let i = event.resultIndex; i < event.results.length; i += 1) {
@@ -1258,9 +1608,15 @@ export function InterviewPage() {
       const gateOn = speaking === 'question' || speaking === 'nudge' || speaking === 'ack'
       if (gateOn && classifySpokenSegment(segment, spokenLineRef.current) !== 'clear') return
 
+      if (!segmentStartedAtRef.current) {
+        segmentStartedAtRef.current = Date.now()
+      }
+      lastActivityAtRef.current = Math.max(lastActivityAtRef.current, Date.now())
+
       if (finalChunk) {
         // One stamp, on the accepted final. Interim never moves lastSpeechAt.
         applyTranscriptSegmentRef.current(finalChunk, Date.now())
+        segmentStartedAtRef.current = 0
         markSttPhase('idle')
         return
       }
@@ -1271,12 +1627,28 @@ export function InterviewPage() {
         draftRef.current = display
       }
       markSttPhase('capturing')
+      tickKickRef.current()
       if (speaking === 'question') handleBargeIn()
     }
-    recognition.onerror = () => setListening(false)
-    recognition.onend = () => {
+    recognition.onerror = (event: Event) => {
+      if (recognitionRef.current !== recognition) return
       setListening(false)
       listeningRef.current = false
+      markSttPhase('idle')
+      const code = (event as Event & { error?: string })?.error || ''
+      if (code === 'no-speech' || code === 'aborted') return
+      if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
+        fatalRecognitionError = true
+      }
+      setDeviceError(`${describeRecognitionError(code)} You can type your answer below.`)
+      setShowTypeFallback(true)
+    }
+    recognition.onend = () => {
+      if (recognitionRef.current !== recognition) return
+      setListening(false)
+      listeningRef.current = false
+      markSttPhase('idle')
+      if (fatalRecognitionError) return
       const duringQuestion = speakingKindRef.current === 'question'
       if (
         listenAfterTtsRef.current &&
@@ -1309,11 +1681,17 @@ export function InterviewPage() {
   function startListening() {
     if (!speechSupported || !micOnRef.current) return
     if (aiSpeakingRef.current && speakingKindRef.current !== 'question') return
-    stopListening()
     baseDraftRef.current = draftRef.current.trim()
     transcriptCommittedRef.current = baseDraftRef.current
 
     if (shouldUseMoonshineVad()) {
+      const prev = recognitionRef.current
+      recognitionRef.current = null
+      try {
+        prev?.stop()
+      } catch {
+        // ignore
+      }
       void moonshineVadRef.current!
         .start()
         .then(() => {
@@ -1321,6 +1699,12 @@ export function InterviewPage() {
           listeningRef.current = true
         })
         .catch(() => {
+          const fallbackStarter = batchFallbackStarterRef.current
+          if (fallbackStarter) {
+            batchFallbackStarterRef.current = null
+            void fallbackStarter()
+            return
+          }
           markWebSpeechFallback()
           setDeviceError('Switched to your browser’s speech recognition for voice answers.')
           startWebSpeechListening()
@@ -1328,24 +1712,29 @@ export function InterviewPage() {
       return
     }
 
+    stopListening()
     startWebSpeechListening()
   }
 
   useEffect(() => {
-    if (stage !== 'interview' || !moonshineSttReady || !moonshineVadReady) return
-    if (webSpeechFallbackRef.current || !listeningRef.current || !micOnRef.current) return
-    if (recognitionRef.current) return
+    if (stage !== 'interview' || !sttBackendReady || !moonshineVadReady) return
+    if (webSpeechFallbackRef.current || !micOnRef.current) return
+    if (finishingRef.current || advancingRef.current) return
     if (aiSpeakingRef.current && speakingKindRef.current !== 'question') return
     if (!shouldUseMoonshineVad()) return
+    // Already listening via VAD + Gemini/Moonshine: do not interrupt.
+    if (listeningRef.current && !recognitionRef.current) return
     stopListening()
     startListening()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stage, moonshineSttReady, moonshineVadReady])
+  }, [stage, sttBackendReady, moonshineVadReady])
   useEffect(() => {
     if (stage !== 'interview' || !question) return
 
     const gen = ++speakGenRef.current
+    turnGenRef.current += 1
     ignoreTranscriptRef.current = false
+    nudgeMutedUntilRef.current = 0
     lastSpeechAtRef.current = 0
     answerWindowStartedAtRef.current = 0
     noAnswerSkipTriggeredRef.current = false
@@ -1396,6 +1785,7 @@ export function InterviewPage() {
 
     const beginQuestion = () => {
       if (gen !== speakGenRef.current || stageRef.current !== 'interview') return
+      questionStartedAtRef.current = Date.now()
       setAiSpeaking(true)
       aiSpeakingRef.current = true
       if (!closing) {
@@ -1485,19 +1875,35 @@ export function InterviewPage() {
         return
       }
       const now = Date.now()
-      // A capture that never ends leaves the transcript empty and blocks the timer. Drop it so typing and time-up work.
+      const vadSpeaking = moonshineVadRef.current?.isSpeaking() ?? false
+      const transcribeInFlight = moonshineVadRef.current?.transcribeInFlight() ?? false
+      // Recover cleanly across all STT paths if 'capturing' stalled without active VAD or transcription.
       if (
         sttPhaseRef.current === 'capturing' &&
         sttPhaseSinceRef.current > 0 &&
-        now - sttPhaseSinceRef.current >= CAPTURE_STUCK_MS
+        (now - sttPhaseSinceRef.current >= CAPTURE_STUCK_MS ||
+          (!vadSpeaking && !transcribeInFlight && now - sttPhaseSinceRef.current >= 1_800))
       ) {
         markSttPhase('idle')
+      }
+      const effectivePhase = effectiveAnswerSttPhase({
+        sttPhase: sttPhaseRef.current,
+        vadSpeaking,
+        transcribeInFlight,
+      })
+      const turnSignals = {
+        transcript: draftRef.current,
+        lastSpeechAt: lastSpeechAtRef.current,
+        sttPhase: effectivePhase,
+        vadSpeaking,
+        transcribeInFlight,
+        typedDraft: typedDraftRef.current,
       }
       // Rules (and the no-answer timeout) live in answerTiming.decideAnswerTick.
       const decision = decideAnswerTick({
         now,
         transcript: draftRef.current,
-        sttPhase: sttPhaseRef.current,
+        sttPhase: effectivePhase,
         lastSpeechAt: lastSpeechAtRef.current,
         answerWindowStartedAt: answerWindowStartedAtRef.current,
         nudged: noAnswerSkipTriggeredRef.current,
@@ -1513,8 +1919,9 @@ export function InterviewPage() {
         muted: !micOnRef.current,
         continueNudgedAt: continueNudgedAtRef.current,
       })
-      // A failed save is retried with a growing pause (2 s, 4 s, 8 s), not every tick.
+      // A failed save is retried with a growing pause (2 s, 4 s, 8 s), not every tick. Time-up bypasses backoff.
       if (
+        !timeUpRef.current &&
         now < resubmitNotBeforeRef.current &&
         (decision === 'start-countdown' || decision === 'submit' || decision === 'submit-now')
       ) {
@@ -1535,24 +1942,29 @@ export function InterviewPage() {
         setEndingCountdown(false)
         submitAnswerRef.current(decision === 'submit' ? 'voice-complete' : 'said-next')
       } else if (timeUpRef.current) {
-        const transcribeInFlight = moonshineVadRef.current?.transcribeInFlight() ?? false
         // A live transcription joins for up to 12 s. The 4 s grace is only when nothing is in flight.
         if (
           transcribeInFlight ||
           timeUpCanAdvance({
             now,
             lastSpeechAt: lastSpeechAtRef.current,
-            sttPhase: sttPhaseRef.current,
+            sttPhase: effectivePhase,
             answerWindowStartedAt: answerWindowStartedAtRef.current,
             phaseSince: sttPhaseSinceRef.current,
             transcribeInFlight,
-            vadSpeaking: moonshineVadRef.current?.isSpeaking() ?? false,
+            vadSpeaking,
             timeUpAt: timeUpAtRef.current,
           })
         ) {
           submitAnswerRef.current('time-up')
         }
       } else if (decision === 'nudge') {
+        if (shouldSuppressNoAnswerAdvance(decision, turnSignals)) {
+          noAnswerSkipTriggeredRef.current = false
+          nudgeEndedAtRef.current = 0
+          setSkipWarnedAt(0)
+          return
+        }
         noAnswerSkipTriggeredRef.current = true
         nudgeEndedAtRef.current = 0
         nudgeCandidate(SILENCE_NUDGE_PROMPT, SILENCE_NUDGE_SPOKEN, () => {
@@ -1562,26 +1974,38 @@ export function InterviewPage() {
           tickKickRef.current()
         })
       } else if (decision === 'no-answer-skip') {
+        if (shouldSuppressNoAnswerAdvance(decision, turnSignals)) {
+          noAnswerSkipTriggeredRef.current = false
+          nudgeEndedAtRef.current = 0
+          setSkipWarnedAt(0)
+          setNoAnswerNotice('')
+          return
+        }
         setNoAnswerNotice('')
         submitAnswerRef.current('no-answer')
       } else if (decision === 'time-nudge') {
         timeNudgedRef.current = true
-        nudgeCandidate(TIME_LEFT_NUDGE_PROMPT)
+        if (shouldSpeakMidTurnNudge(decision, turnSignals)) {
+          nudgeCandidate(TIME_LEFT_NUDGE_PROMPT)
+        } else {
+          showSilentNotice(TIME_LEFT_NUDGE_PROMPT)
+        }
       } else if (decision === 'continue-nudge') {
         continueNudgedAtRef.current = Date.now()
-        nudgeCandidate(CONTINUE_NUDGE_SPOKEN, CONTINUE_NUDGE_SPOKEN, () => {
-          // The quiet spell that ends the answer counts from the end of the check-in.
-          continueNudgedAtRef.current = Date.now()
-          tickKickRef.current()
-        })
+        showSilentNotice(CONTINUE_NUDGE_SPOKEN)
       }
     }
     const nextDelay = () => {
       const now = Date.now()
+      const effectivePhase = effectiveAnswerSttPhase({
+        sttPhase: sttPhaseRef.current,
+        vadSpeaking: moonshineVadRef.current?.isSpeaking() ?? false,
+        transcribeInFlight: moonshineVadRef.current?.transcribeInFlight() ?? false,
+      })
       const wake = answerTickWakeAt({
         now,
         transcript: draftRef.current,
-        sttPhase: sttPhaseRef.current,
+        sttPhase: effectivePhase,
         lastSpeechAt: lastSpeechAtRef.current,
         answerWindowStartedAt: answerWindowStartedAtRef.current,
         nudged: noAnswerSkipTriggeredRef.current,
@@ -1612,7 +2036,7 @@ export function InterviewPage() {
     return () => {
       alive = false
       window.clearTimeout(timer)
-      tickKickRef.current = () => {}
+      tickKickRef.current = () => { }
     }
     // Reads the live question through questionsRef. Do not add `questions` here: that would restart the tick.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1684,6 +2108,10 @@ export function InterviewPage() {
     if (!canStart || starting) return
     // Inside the click, before any await: iOS Safari only lets audio start from a user gesture (B11).
     unlockSpeechAudio()
+    const vadCtx = ensureVadAudioContext()
+    if (vadCtx && vadCtx.state === 'suspended') {
+      void vadCtx.resume().catch(() => undefined)
+    }
 
     const camLabel = streamRef.current?.getVideoTracks()[0]?.label
     if (looksLikeVirtualCamera(camLabel)) {
@@ -1714,7 +2142,32 @@ export function InterviewPage() {
     await startInterview()
   }
 
+  useEffect(() => {
+    if (!syncingReadinessProfile) return
+    let cancelled = false
+    void pullProfileFromApi()
+      .then((remote) => {
+        if (!cancelled && remote) setLiveProfile(remote)
+      })
+      .finally(() => {
+        if (!cancelled) setSyncingReadinessProfile(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [syncingReadinessProfile])
+
   async function startInterview() {
+    if (syncingReadinessProfile || !interviewReadiness.ready) {
+      setDeviceError(
+        interviewReadiness.ready
+          ? 'Checking your onboarding and resume profile...'
+          : interviewReadiness.message,
+      )
+      setStartRetryable(false)
+      setReadinessBlocked(true)
+      return
+    }
     if (!streamReady) {
       setDeviceError('Allow microphone access before joining the interview room.')
       return
@@ -1764,6 +2217,9 @@ export function InterviewPage() {
       // switches to the on-device model at the next question once it is ready (it never blocks the join for 12 s).
       setJoinPhase('session')
       const voicePromise = prepareVoiceForRoom('join')
+      const ackWarmPromise =
+        voicePathPromiseRef.current ??
+        prepareInterviewVoice(ACK_LINES).catch(() => undefined)
       const sessionPromise = beginLobbySessionPrep(lobbySessionKey, () =>
         runLobbySessionPrep({
           role,
@@ -1793,7 +2249,19 @@ export function InterviewPage() {
         ),
       )
       setJoinPhase('voice')
-      const voice = await voicePromise
+      const [voice] = await Promise.all([
+        voicePromise,
+        Promise.race([ackWarmPromise, new Promise((r) => window.setTimeout(r, 2500))]),
+      ])
+      if (!geminiSttReadyRef.current) {
+        void chooseGeminiSttPath().then((path) => {
+          if (path === 'gemini') {
+            geminiSttReadyRef.current = true
+            sttReadyRef.current = true
+            setGeminiSttReady(true)
+          }
+        })
+      }
       const { started, targetJob, mergedProfile } = sessionPayload
       activeJobRef.current = targetJob
       const nameFromProfile = displayNameFromSessionProfile(mergedProfile, candidateDisplayName)
@@ -1805,16 +2273,28 @@ export function InterviewPage() {
       sessionIdRef.current = started.sessionId
       applyInterviewerSession(started.sessionId || null, started.persona ?? null)
       varietySeedRef.current = started.varietySeed || varietySeedRef.current
-      totalTurnsRef.current = Math.max(
-        started.total || 0,
-        started.questions?.length || 0,
-        MAX_ADAPTIVE_QUESTIONS,
-      )
+      totalTurnsRef.current =
+        started.total && started.total > 0
+          ? started.total
+          : started.questions?.length || MAX_ADAPTIVE_QUESTIONS
       setQuestions(started.questions)
       // Back after a reload / crash: same session, same questions, answers kept; continue where it stopped.
       const resumePoint = resumePointFromStart(started)
       resumedAtIndexRef.current = started.resumed ? resumePoint.current : -1
-      answersRef.current = resumePoint.answers
+      const hydratedAnswers = [...resumePoint.answers]
+      const hydratedSaved = new Map<number, string>()
+      resumePoint.answers.forEach((ans, idx) => {
+        if (ans && ans.trim()) hydratedSaved.set(idx, ans)
+      })
+      if (started.sessionId) {
+        for (const [idx, queuedAns] of getQueuedAnswersMap(started.sessionId)) {
+          hydratedAnswers[idx] = queuedAns
+          if (queuedAns.trim()) hydratedSaved.set(idx, queuedAns)
+        }
+        void flushInterviewAnswerOutbox(started.sessionId)
+      }
+      answersRef.current = hydratedAnswers
+      savedAnswersRef.current = hydratedSaved
       historyRef.current = resumePoint.history
       setCurrent(resumePoint.current)
       setLobbyNotice('')
@@ -1825,6 +2305,8 @@ export function InterviewPage() {
       setShowTypeFallback(!speechSupported || (voice === 'fallback' && !webSpeechSupported))
       if (recordingConsent && !sessionIdRef.current) throw new Error('We could not connect to your interview. Please reconnect before starting a recording.')
 
+      markInterviewStartedFlag()
+      void markCandidateOnboardingCompleteAfterInterview()
       setStage('interview')
       reviewRef.current = new ReviewEventTracker({ externalMultiPerson: true })
       multiPersonRef.current = new MultiPersonMonitor(onMultiPersonIncident)
@@ -1854,10 +2336,18 @@ export function InterviewPage() {
         return
       }
       const paymentRequired = err instanceof Error && err.name === RETAKE_PAYMENT_REQUIRED_ERROR
+      const blockedByReadiness =
+        err instanceof Error &&
+        (err.name === RESUME_REQUIRED_ERROR || err.name === ONBOARDING_INCOMPLETE_ERROR)
       setRetakePaymentRequired(paymentRequired)
-      setStartRetryable(!paymentRequired)
+      setReadinessBlocked(blockedByReadiness)
+      setStartRetryable(!paymentRequired && !blockedByReadiness)
       // Never developer text (API keys, "Failed to fetch") in front of the candidate.
-      setDeviceError(paymentRequired && err instanceof Error ? err.message : candidateStartErrorMessage(err))
+      setDeviceError(
+        (paymentRequired || blockedByReadiness) && err instanceof Error
+          ? err.message
+          : candidateStartErrorMessage(err),
+      )
     } finally {
       setStarting(false)
       setJoinPhase('')
@@ -1873,16 +2363,36 @@ export function InterviewPage() {
    */
   async function prepareVoiceForRoom(mode: 'lobby' | 'join' = 'lobby'): Promise<'done' | 'fallback'> {
     if (webSpeechFallbackRef.current) return 'done'
-    if (isLobbyLocalSttReady(lobbySttSnapshotRef.current)) return 'done'
+    if (isLobbySttReady(lobbySttSnapshotRef.current)) return 'done'
+    if (!geminiSttReadyRef.current) {
+      const path = await chooseGeminiSttPath()
+      if (path === 'gemini') {
+        geminiSttReadyRef.current = true
+        sttReadyRef.current = true
+        setGeminiSttReady(true)
+        lobbySttSnapshotRef.current = { ...lobbySttSnapshotRef.current, geminiSttReady: true }
+        if (isLobbySttReady(lobbySttSnapshotRef.current)) return 'done'
+      } else if (path === 'unavailable') {
+        moonshineStt.preloadNow()
+      }
+    }
     const failed = (): 'fallback' => {
       if (webSpeechSupported) markWebSpeechFallback()
       return 'fallback'
     }
-    if (moonshineInitFailed || lobbySttSnapshotRef.current.moonshineStatus === 'error') return failed()
+    if (
+      moonshineInitFailed ||
+      (!geminiSttReadyRef.current && lobbySttSnapshotRef.current.moonshineStatus === 'error')
+    ) {
+      return failed()
+    }
     const capMs = mode === 'lobby' ? 120_000 : webSpeechSupported ? JOIN_STT_WAIT_WITH_WEB_SPEECH_MS : LOBBY_STT_WAIT_CAP_MS
     const gate = await Promise.race([
       waitForLobbyLocalStt(() => lobbySttSnapshotRef.current, {
-        waitMoonshine: (maxMs) => moonshineStt.waitUntilReady(maxMs),
+        waitMoonshine: async (maxMs) => {
+          if (geminiSttReadyRef.current) return true
+          return moonshineStt.waitUntilReady(maxMs)
+        },
         waitVad: async (maxMs) => {
           const deadline = Date.now() + maxMs
           while (Date.now() < deadline) {
@@ -1903,7 +2413,7 @@ export function InterviewPage() {
     // Still downloading is not a failure: keep the on-device model for later questions.
     // The snapshot is a ref and may have changed while waiting (TypeScript still narrows it from above).
     const statusNow: string = lobbySttSnapshotRef.current.moonshineStatus
-    if (statusNow === 'error' || moonshineInitFailed) return failed()
+    if ((statusNow === 'error' && !geminiSttReadyRef.current) || moonshineInitFailed) return failed()
     return 'fallback'
   }
 
@@ -1924,11 +2434,10 @@ export function InterviewPage() {
   useEffect(() => {
     if (stage !== 'setup' || !interviewConsent || voicePathPrepRef.current) return
     voicePathPrepRef.current = true
-    void prepareInterviewVoice(ACK_LINES)
+    voicePathPromiseRef.current = prepareInterviewVoice(ACK_LINES)
       .then(() => {
         // Kept in memory for the whole interview, so they start instantly in the interviewer's voice.
         prefetchSpeech(MOVE_ON_LINE, { pinned: true })
-        prefetchSpeech(NEXT_QUESTION_BRIDGE_LINE, { pinned: true })
         prefetchSpeech(SILENCE_NUDGE_SPOKEN, { pinned: true })
       })
       .catch(() => undefined)
@@ -1937,6 +2446,7 @@ export function InterviewPage() {
   /** Question batch + session start run silently while the candidate is in the waiting room. */
   useEffect(() => {
     if (stage !== 'setup' || !interviewConsent) return
+    if (syncingReadinessProfile || !interviewReadiness.ready) return
     if (scheduledInviteAccess && !scheduledInviteAccess.canStart) return
     void beginLobbySessionPrep(lobbySessionKey, () =>
       runLobbySessionPrep({
@@ -1981,18 +2491,32 @@ export function InterviewPage() {
           setDeviceError(err.message)
           // They cannot start from here: release the camera and microphone instead of keeping them on.
           stopTracks()
+        } else if (
+          err instanceof Error &&
+          (err.name === RESUME_REQUIRED_ERROR || err.name === ONBOARDING_INCOMPLETE_ERROR)
+        ) {
+          invalidateLobbySessionPrep()
+          setReadinessBlocked(true)
+          setStartRetryable(false)
+          setDeviceError(err.message)
+          stopTracks()
         }
         /* otherwise join will retry; never surface “preparing questions” in the lobby */
       })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stage, interviewConsent, lobbySessionKey, scheduledInviteAccess?.canStart])
+  }, [stage, interviewConsent, lobbySessionKey, scheduledInviteAccess?.canStart, syncingReadinessProfile, interviewReadiness.ready])
 
   async function endInterviewEarly() {
-    if (finishingRef.current || stage !== 'interview') return
+    if (advancingRef.current || finishingRef.current || stage !== 'interview') return
+    advancingRef.current = true
     setLeaveConfirm(false)
-    // An answer still being transcribed belongs to the interview: wait for it (briefly) before snapshotting.
+    // An answer still being spoken/transcribed belongs to the interview: flush and wait briefly before snapshotting.
+    await moonshineVadRef.current?.flush()
     await moonshineVadRef.current?.joinTranscript(LEAVE_TRANSCRIPT_JOIN_MS)
-    if (finishingRef.current || stageRef.current !== 'interview') return
+    if (finishingRef.current || stageRef.current !== 'interview') {
+      advancingRef.current = false
+      return
+    }
     stopAllSpeech()
     const next = [...answersRef.current]
     next[current] = draftRef.current.trim()
@@ -2005,11 +2529,13 @@ export function InterviewPage() {
         MIN_ANSWER_CHARS,
       )
     ) {
+      advancingRef.current = false
       void recorderRef.current.stop()
       leaveInterviewRoom(navigate)
       return
     }
     finishingRef.current = true
+    advancingRef.current = false
     finish(next, false)
   }
 
@@ -2022,6 +2548,15 @@ export function InterviewPage() {
     answersRef.current = next
     finishingRef.current = true
     finish(next, false)
+  }
+
+  /** Show a non-speaking status prompt on screen without interrupting candidate speech with TTS. */
+  function showSilentNotice(text: string) {
+    const forIndex = currentRef.current
+    setNoAnswerNotice(text)
+    window.setTimeout(() => {
+      if (currentRef.current === forIndex) setNoAnswerNotice((n) => (n === text ? '' : n))
+    }, 6000)
   }
 
   /**
@@ -2060,10 +2595,6 @@ export function InterviewPage() {
   function skipQuestion() {
     if (finishingRef.current || advancingRef.current || stage !== 'interview') return
     ignoreTranscriptRef.current = true
-    draftRef.current = ''
-    setDraft('')
-    transcriptCommittedRef.current = ''
-    baseDraftRef.current = ''
     void submitAnswer('skip')
   }
 
@@ -2139,6 +2670,7 @@ export function InterviewPage() {
     advancingRef.current = true
     setAdvancing(true)
     const index = current
+    const draftBeforeSubmit = draftRef.current
     let answer = ''
 
     /**
@@ -2150,7 +2682,8 @@ export function InterviewPage() {
      */
     const stayOnQuestion = (notice: string, opts: { autoResubmit: boolean }) => {
       answerTakenRef.current = false
-      const back = mergeLateWords(answer, lateWordsRef.current)
+      const baseRestore = reason === 'skip' && !answer.trim() ? draftBeforeSubmit : answer
+      const back = mergeLateWords(baseRestore, lateWordsRef.current)
       lateWordsRef.current = ''
       ignoreTranscriptRef.current = false
       draftRef.current = back
@@ -2191,224 +2724,265 @@ export function InterviewPage() {
         reason === 'voice-complete' && answer.trim()
           ? { index, question: questions[index], answer, until: Date.now() + CARRY_OVER_MS }
           : null
+      currentRef.current = to
+      turnGenRef.current += 1
+      segmentStartedAtRef.current = 0
+      questionStartedAtRef.current = 0
       lastSpeechAtRef.current = 0
       answerWindowStartedAtRef.current = 0
+      countdownStartedAtRef.current = 0
+      setEndingCountdown(false)
+      draftRef.current = ''
+      setDraft('')
+      transcriptCommittedRef.current = ''
+      baseDraftRef.current = ''
       timeUpRef.current = false
       if (answer) setDeviceError('')
       setCurrent(to)
     }
 
     try {
-    if (reason === 'skip') {
-      ignoreTranscriptRef.current = true
-      draftRef.current = ''
-      setDraft('')
-      transcriptCommittedRef.current = ''
-      baseDraftRef.current = ''
-      listenAfterTtsRef.current = false
-      stopAllSpeech()
-    } else if (waitsForTranscript) {
-      // Cancel her voice only. VAD keeps running so an in-flight transcription can still land.
-      speakGenRef.current += 1
-      cancelSpeech()
-      setAiSpeaking(false)
-      aiSpeakingRef.current = false
-      await moonshineVadRef.current?.joinTranscript(TRANSCRIPT_JOIN_MS)
-      if (finishingRef.current || stageRef.current !== 'interview') return
-      speakingKindRef.current = null
-    } else {
-      listenAfterTtsRef.current = false
-      stopAllSpeech()
-    }
-
-    // Never an empty answer over one this question already saved (B1).
-    answer = answerToSend({ reason, draft: draftRef.current, savedAnswer: savedAnswersRef.current.get(index) })
-    // B7: from here on, new words are held (lateWordsRef) instead of joining the answer that is being sent.
-    answerTakenRef.current = true
-    lateWordsRef.current = ''
-    const next = [...answersRef.current]
-    next[index] = answer
-    answersRef.current = next
-
-    const answeredCount = next.filter((a) => a && a.trim()).length
-    if (isEndInterviewCommand(answer)) {
-      if (answeredCount < 1 && index === 0 && !answer.replace(/end|stop|finish|done/gi, '').trim()) {
-        answerTakenRef.current = false
-        setDeviceError('Share at least one answer first, then say "end the interview".')
-        listenAfterTtsRef.current = true
+      if (reason === 'skip') {
+        ignoreTranscriptRef.current = true
+        draftRef.current = ''
+        setDraft('')
+        transcriptCommittedRef.current = ''
+        baseDraftRef.current = ''
+        listenAfterTtsRef.current = false
+        stopAllSpeech()
+      } else if (waitsForTranscript) {
+        const submitStartedAt = Date.now()
+        const draftBeforeFlush = draftRef.current
+        // Cancel her voice only. Flush any active speech segment so clicking Submit never drops the tail, then wait.
+        speakGenRef.current += 1
+        cancelSpeech()
+        setAiSpeaking(false)
+        aiSpeakingRef.current = false
+        await moonshineVadRef.current?.flush()
+        await moonshineVadRef.current?.joinTranscript(TRANSCRIPT_JOIN_MS)
+        if (finishingRef.current || stageRef.current !== 'interview') return
+        const newSpeechDuringFlush = segmentStartedAtRef.current > submitStartedAt
+        if (
+          shouldResumeListeningInsteadOfSubmitting({
+            reason,
+            timeUp: timeUpRef.current,
+            vadSpeaking: moonshineVadRef.current?.isSpeaking() ?? false,
+            transcribeInFlight: moonshineVadRef.current?.transcribeInFlight() ?? false,
+            sttPhase: sttPhaseRef.current,
+            transcriptBeforeJoin: newSpeechDuringFlush ? '' : draftBeforeFlush,
+            transcriptAfterJoin: draftRef.current,
+          })
+        ) {
+          listenAfterTtsRef.current = true
+          if (micOnRef.current && speechSupported) startListening()
+          tickKickRef.current()
+          return
+        }
         speakingKindRef.current = null
-        if (micOnRef.current) startListening()
-        return
+      } else {
+        listenAfterTtsRef.current = false
+        stopAllSpeech()
       }
-      finishingRef.current = true
-      finish(next, false)
-      return
-    }
 
-    if (
-      !adaptiveRef.current &&
-      index >= questions.length - 1
-    ) {
-      finishingRef.current = true
-      finish(next, false)
-      return
-    }
+      // Never an empty answer over one this question already saved (B1).
+      answer = answerToSend({ reason, draft: reason === 'skip' ? '' : draftRef.current, savedAnswer: savedAnswersRef.current.get(index) })
+      // B7: from here on, new words are held (lateWordsRef) instead of joining the answer that is being sent.
+      answerTakenRef.current = true
+      lateWordsRef.current = ''
+      const next = [...answersRef.current]
+      next[index] = answer
+      answersRef.current = next
 
-    const currentQuestion = questions[index]
-    historyRef.current = [
-      ...historyRef.current.slice(0, index),
-      { question: currentQuestion, answer },
-    ]
-    // Last turn, or a job-link interview past its 20-minute budget: save, then wrap up.
-    const finishesHere =
-      (adaptiveRef.current && historyRef.current.length >= totalTurnsRef.current) ||
-      isInterviewOverBudget(interviewStartedAtRef.current, Date.now(), budgetMinutesRef.current)
-    const nextIdx = index + 1
-    const preloaded = questions[nextIdx]
-    const usePreloaded =
-      adaptiveRef.current &&
-      isPreloadedInterviewQuestion(preloaded) &&
-      !isDeferredAdaptiveQuestion(preloaded)
-    const serverSession = isServerInterviewSession(sessionIdRef.current)
-
-    // Ava acknowledges at once, from memory. Nothing below waits for it.
-    if (serverSession) speakSaveAck(index, Boolean(answer.trim()) && reason !== 'skip')
-
-    // A question generated live (experienced turn 7) is requested NOW, alongside the save and the acknowledgement,
-    // not after them. /next records the answer too, so whichever request is written last keeps it.
-    const fetchNext =
-      finishesHere || usePreloaded
-        ? null
-        : () => {
-            const controller = new AbortController()
-            nextAbortRef.current = controller
-            return sendWithReconnect(
-              () =>
-                fetchNextAdaptiveQuestion({
-                  sessionId: sessionIdRef.current,
-                  role,
-                  level,
-                  profile: getProfile(),
-                  jobDescription: customJd,
-                  explicitRoleTrack:
-                    roleTrackExplicitRef.current ||
-                    Boolean(targetJobRaw) ||
-                    customJd.trim().length >= 40,
-                  totalTurns: totalTurnsRef.current,
-                  history: historyRef.current,
-                  lastQuestion: currentQuestion,
-                  lastAnswer: answer,
-                  varietySeed: varietySeedRef.current,
-                  questionIndex: index,
-                  advanceReason: reason,
-                  signal: controller.signal,
-                }),
-              {
-                // Offline: the answer is queued and re-sent when the connection returns (it is never dropped).
-                onOffline: () => setConnectionNotice(OFFLINE_ANSWER_MESSAGE),
-                onSaved: () => {
-                  setConnectionNotice(ANSWER_SAVED_MESSAGE)
-                  window.setTimeout(() => setConnectionNotice((n) => (n === ANSWER_SAVED_MESSAGE ? '' : n)), 5000)
-                },
-                cancelled: () => finishingRef.current || stageRef.current !== 'interview',
-              },
-            )
-          }
-
-    // Saved on the server BEFORE moving on (a reload / crash resumes with it). If it cannot be saved, the question
-    // stays with "Couldn't save — Retry": never a silent advance. advanceReason says why the question moved on.
-    // A live follow-up that takes a while to write: fill the silence once ("Let me think of a good follow-up…").
-    const bridgeTimer = fetchNext
-      ? window.setTimeout(() => {
-          if (finishingRef.current || currentRef.current !== index || !advancingRef.current || aiSpeakingRef.current) {
-            return
-          }
-          playAckLine(NEXT_QUESTION_BRIDGE_LINE)
-        }, NEXT_QUESTION_BRIDGE_AFTER_MS)
-      : undefined
-    const outcome = await advanceAfterAnswer<Question>({
-      save: serverSession
-        ? () =>
-            saveAnswerBeforeAdvance(() =>
-              recordInterviewAnswer({
-                sessionId: sessionIdRef.current,
-                questionIndex: index,
-                question: currentQuestion,
-                answer,
-                advanceReason: reason,
-              }),
-            )
-        : async () => true,
-      fetchNext,
-    })
-    window.clearTimeout(bridgeTimer)
-    if (finishingRef.current || stageRef.current !== 'interview') return
-
-    if (outcome.kind === 'save-failed') {
-      nextAbortRef.current?.abort()
-      const offline = typeof navigator !== 'undefined' && navigator.onLine === false
-      stayOnQuestion(offline ? OFFLINE_ANSWER_MESSAGE : 'Couldn’t save your answer.', { autoResubmit: true })
-      if (offline) {
-        const onBack = () => {
-          window.removeEventListener('online', onBack)
-          if (stageRef.current === 'interview' && currentRef.current === index) submitAnswerRef.current(reason)
+      const priorAnsweredCount = next.slice(0, index).filter((a) => a && a.trim()).length
+      if (isEndInterviewCommand(answer)) {
+        if (
+          priorAnsweredCount < 1 &&
+          !answer.replace(/\b(please|can|could|we|let|us|want|to|end|stop|finish|done|the|this|interview)\b/gi, '').trim()
+        ) {
+          answerTakenRef.current = false
+          setDeviceError('Share at least one answer first, then say "end the interview".')
+          listenAfterTtsRef.current = true
+          speakingKindRef.current = null
+          if (micOnRef.current) startListening()
+          return
         }
-        window.addEventListener('online', onBack)
-      }
-      return
-    }
-    if (serverSession && answer.trim()) savedAnswersRef.current.set(index, answer)
-
-    if (outcome.kind === 'next-failed') {
-      const err = outcome.error
-      if (err instanceof Error && err.message === 'INTERVIEW_COMPLETE') {
         finishingRef.current = true
-        finish([...answersRef.current], false)
+        finish(next, false)
         return
       }
-      stayOnQuestion(NEXT_QUESTION_FAILED_MESSAGE, { autoResubmit: false })
-      return
-    }
 
-    if (finishesHere) {
-      finishingRef.current = true
-      finish(next, false)
-      return
-    }
+      if (
+        !adaptiveRef.current &&
+        index >= questions.length - 1
+      ) {
+        finishingRef.current = true
+        finish(next, false)
+        return
+      }
 
-    if (usePreloaded) {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        // The next question is already here; the answer is kept and goes with the interview once back online.
-        setConnectionNotice(OFFLINE_ANSWER_MESSAGE)
-        const onBack = () => {
-          window.removeEventListener('online', onBack)
-          setConnectionNotice(ANSWER_SAVED_MESSAGE)
-          window.setTimeout(() => setConnectionNotice((n) => (n === ANSWER_SAVED_MESSAGE ? '' : n)), 5000)
+      const currentQuestion = questions[index]
+      const nextHistory = [...historyRef.current]
+      while (nextHistory.length < index) {
+        const gapIdx = nextHistory.length
+        nextHistory.push({ question: questions[gapIdx] || currentQuestion, answer: answersRef.current[gapIdx] || '' })
+      }
+      nextHistory[index] = { question: currentQuestion, answer }
+      historyRef.current = nextHistory
+      // Last turn, or a job-link interview past its 20-minute budget: save, then wrap up.
+      const finishesHere =
+        (adaptiveRef.current && historyRef.current.length >= totalTurnsRef.current) ||
+        isInterviewOverBudget(interviewStartedAtRef.current, Date.now(), budgetMinutesRef.current)
+      const nextIdx = index + 1
+      const preloaded = questions[nextIdx]
+      const serverSession = isServerInterviewSession(sessionIdRef.current)
+      const hasPreloadedNext =
+        isPreloadedInterviewQuestion(preloaded) && !isDeferredAdaptiveQuestion(preloaded)
+      const usePreloaded =
+        !serverSession ||
+        finishesHere ||
+        !adaptiveRef.current ||
+        hasPreloadedNext
+
+      // Ava acknowledges at once, from memory. Next question speech queues cleanly behind ackPlaybackRef in beginQuestion.
+      if (serverSession) speakSaveAck(index, Boolean(answer.trim()) && reason !== 'skip')
+
+      // Persist the answer in the background durable outbox immediately so advancing to the next question never stalls.
+      if (serverSession && sessionIdRef.current) {
+        if (answer.trim()) savedAnswersRef.current.set(index, answer)
+        enqueueInterviewAnswer(
+          {
+            sessionId: sessionIdRef.current,
+            questionIndex: index,
+            question: currentQuestion,
+            answer,
+            advanceReason: reason,
+          },
+          {
+            onTerminal: (detail) => {
+              if (detail.ended) {
+                setConnectionNotice('Your interview session has ended.')
+              }
+            },
+          },
+        )
+      }
+
+      const flushFinalTurnLateWords = () => {
+        if (!lateWordsRef.current.trim()) return
+        const merged = mergeLateWords(next[index] ?? '', lateWordsRef.current)
+        next[index] = merged
+        answersRef.current = next
+        if (nextHistory[index]) nextHistory[index] = { question: currentQuestion, answer: merged }
+        historyRef.current = nextHistory
+        if (merged.trim()) savedAnswersRef.current.set(index, merged)
+        lateWordsRef.current = ''
+        if (serverSession && sessionIdRef.current) {
+          clearAnswerDraft(sessionIdRef.current, index)
+          enqueueInterviewAnswer({
+            sessionId: sessionIdRef.current,
+            questionIndex: index,
+            question: currentQuestion,
+            answer: merged,
+            advanceReason: reason,
+          })
         }
-        window.addEventListener('online', onBack)
       }
-      moveTo(nextIdx)
-      return
-    }
 
-    const nextQuestion = outcome.question
-    if (!nextQuestion) throw new Error('No next question.')
-    // Start its audio now: it downloads while the acknowledgement plays.
-    prefetchSpeech(questionSpokenText(nextQuestion, nextIdx, firstName))
-    if (historyRef.current.length >= totalTurnsRef.current) {
-      finishingRef.current = true
-      finish(next, false)
-      return
-    }
-    setQuestions((prev) => {
-      const copy = [...prev]
-      while (copy.length <= nextIdx) {
-        copy.push(nextQuestion)
+      if (finishesHere) {
+        flushFinalTurnLateWords()
+        finishingRef.current = true
+        finish(next, false)
+        return
       }
-      copy[nextIdx] = nextQuestion
-      return copy
-    })
-    moveTo(nextIdx)
+
+      if (usePreloaded) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          setConnectionNotice(OFFLINE_ANSWER_MESSAGE)
+          const onBack = () => {
+            window.removeEventListener('online', onBack)
+            setConnectionNotice(ANSWER_SAVED_MESSAGE)
+            window.setTimeout(() => setConnectionNotice((n) => (n === ANSWER_SAVED_MESSAGE ? '' : n)), 5000)
+          }
+          window.addEventListener('online', onBack)
+        }
+        const preloadedSpoken = questionSpokenText(preloaded, nextIdx, firstName)
+        if (preloadedSpoken) prefetchSpeech(preloadedSpoken)
+        moveTo(nextIdx)
+        return
+      }
+
+      // Deferred adaptive turn (e.g. live follow-up or dynamic turn): request from /api/interview/next now.
+      const controller = new AbortController()
+      nextAbortRef.current = controller
+      const fetchNext = () =>
+        sendWithReconnect(
+          () =>
+            fetchNextAdaptiveQuestion({
+              sessionId: sessionIdRef.current,
+              role,
+              level,
+              profile: getProfile(),
+              jobDescription: customJd,
+              explicitRoleTrack:
+                roleTrackExplicitRef.current ||
+                Boolean(targetJobRaw) ||
+                customJd.trim().length >= 40,
+              totalTurns: totalTurnsRef.current,
+              history: historyRef.current,
+              lastQuestion: currentQuestion,
+              lastAnswer: answer,
+              varietySeed: varietySeedRef.current,
+              questionIndex: index,
+              advanceReason: reason,
+              signal: controller.signal,
+            }),
+          {
+            onOffline: () => setConnectionNotice(OFFLINE_ANSWER_MESSAGE),
+            onSaved: () => {
+              setConnectionNotice(ANSWER_SAVED_MESSAGE)
+              window.setTimeout(() => setConnectionNotice((n) => (n === ANSWER_SAVED_MESSAGE ? '' : n)), 5000)
+            },
+            cancelled: () => finishingRef.current || stageRef.current !== 'interview',
+            signal: controller.signal,
+          },
+        )
+
+      let nextQuestion: Question
+      try {
+        nextQuestion = await fetchNext()
+      } catch (nextErr) {
+        if (finishingRef.current || stageRef.current !== 'interview') return
+        if (nextErr instanceof Error && nextErr.message === 'INTERVIEW_COMPLETE') {
+          finishingRef.current = true
+          finish([...answersRef.current], false)
+          return
+        }
+        if (isPreloadedInterviewQuestion(preloaded)) {
+          nextQuestion = preloaded
+        } else {
+          stayOnQuestion(NEXT_QUESTION_FAILED_MESSAGE, { autoResubmit: false })
+          return
+        }
+      }
+      if (finishingRef.current || stageRef.current !== 'interview') return
+
+      if (!nextQuestion) throw new Error('No next question.')
+      prefetchSpeech(questionSpokenText(nextQuestion, nextIdx, firstName))
+      if (historyRef.current.length >= totalTurnsRef.current) {
+        flushFinalTurnLateWords()
+        finishingRef.current = true
+        finish(next, false)
+        return
+      }
+      setQuestions((prev) => {
+        const copy = [...prev]
+        while (copy.length <= nextIdx) {
+          copy.push(nextQuestion)
+        }
+        copy[nextIdx] = nextQuestion
+        return copy
+      })
+      moveTo(nextIdx)
     } catch (err) {
       if (finishingRef.current || stageRef.current !== 'interview') return
       if (err instanceof Error && err.message === 'INTERVIEW_COMPLETE') {
@@ -2441,7 +3015,8 @@ export function InterviewPage() {
    * completion page waits on the scoring job (see lib/interviewFinishJob).
    */
   function finish(finalAnswers: string[], banned: boolean, banReason?: string) {
-    const paired = collectInterviewPairs(questions, finalAnswers, historyRef.current)
+    const liveQuestions = questionsRef.current.length ? questionsRef.current : questions
+    const paired = collectInterviewPairs(liveQuestions, finalAnswers, historyRef.current)
     if (!paired.questions.length) {
       finishingRef.current = false
       setDeviceError('No answered questions to score yet. Answer at least one question, or use Leave to exit.')
@@ -2518,16 +3093,43 @@ export function InterviewPage() {
         })
         if (!cloud.ok && !cloud.skipped) {
           console.warn('[InterviewPage] recording upload failed:', cloud.error)
+          await enqueuePendingRecording({
+            sessionId: serverSessionId,
+            blob: clip.blob,
+            mimeType: clip.blob.type || 'video/webm',
+            createdAt: new Date().toISOString(),
+          })
         }
       } catch (error) {
         console.warn('[InterviewPage] recording upload error', error)
+        if (pendingClipRef.current && serverSessionId) {
+          await enqueuePendingRecording({
+            sessionId: serverSessionId,
+            blob: pendingClipRef.current.blob,
+            mimeType: pendingClipRef.current.blob.type || 'video/webm',
+            createdAt: new Date().toISOString(),
+          })
+        }
       }
     })()
 
     // Background: score the answers and save the report. The completion page waits on this job.
     startInterviewFinishJob(
-      { role, level, startedAt: new Date(interviewStartedAtRef.current || Date.now()).toISOString() },
+      {
+        role,
+        level,
+        startedAt: new Date(interviewStartedAtRef.current || Date.now()).toISOString(),
+        qa: paired.questions.map((q, idx) => ({
+          category: q.category || '',
+          topic: q.topic || '',
+          question: q.text,
+          answer: paired.answers[idx] ?? '',
+        })),
+      },
       async () => {
+        if (serverSessionId) {
+          await flushInterviewAnswerOutbox(serverSessionId, { maxRetries: 3 })
+        }
         const request = {
           role,
           level,
@@ -2540,11 +3142,15 @@ export function InterviewPage() {
         try {
           scored = await scoreInterviewRemote({ ...request, sessionId })
         } catch (scoreErr) {
-          console.warn('[InterviewPage] score failed, retrying local score', scoreErr)
+          if (serverSessionId) {
+            throw scoreErr
+          }
+          console.warn('[InterviewPage] offline score fallback triggered', scoreErr)
           scored = await scoreInterviewRemote({ ...request, sessionId: null })
         }
+        if (serverSessionId) clearAnswerOutbox(serverSessionId)
         scored.sessionId = sessionId || undefined
-        scored.integrity = integrity
+        scored.integrity = { ...integrity, ...(scored.integrity ?? {}) }
         saveInterviewResult(stripProctoringForCandidateView(scored))
         if (sessionId) {
           sessionStorage.setItem('hireright.lastInterviewSessionId', sessionId)
@@ -2586,15 +3192,21 @@ export function InterviewPage() {
 
   function retake() {
     invalidateLobbySessionPrep()
+    resetGeminiSttState()
+    resetWebSpeechFallback()
     lobbyVoicePrepRef.current = false
     voicePathPrepRef.current = false
+    voicePathPromiseRef.current = null
     ackedIndexRef.current = null
     ackPlaybackRef.current = null
     savedAnswersRef.current = new Map()
+    historyRef.current = []
+    nudgeMutedUntilRef.current = 0
     finishingRef.current = false
     answersRef.current = []
     sessionIdRef.current = null
     varietySeedRef.current = ''
+    setSttRetryNonce((n) => n + 1)
     multiBanRef.current = 0
     multiPersonRef.current = null
     setMultiPersonActive(false)
@@ -2644,8 +3256,11 @@ export function InterviewPage() {
     checklist.every(Boolean) &&
     !starting &&
     !retakePaymentRequired &&
+    !readinessBlocked &&
+    !syncingReadinessProfile &&
+    interviewReadiness.ready &&
     scheduleAllowsStart &&
-    (skipCamera || (streamReady && !faceBlocks && faceStatus.faceCount === 1))
+    (skipCamera || (streamReady && !faceBlocks && faceStatus.faceCount === 1 && framingStable))
   const closingTurn = stage === 'interview' && isClosingStatement(question)
   // While the interviewer is speaking that is what the status says: room noise picked up by the microphone used to
   // flip it to "Recording your answer…" several times a second. A real interruption stops her voice (aiSpeaking
@@ -2653,26 +3268,26 @@ export function InterviewPage() {
   const callStatus = closingTurn
     ? `${interviewerName} is wrapping up — no answer needed`
     : endingCountdown
-    ? ENDING_COUNTDOWN_LABEL
-    : advancing
-    ? slowSave
-      ? 'Still saving — your connection is slow, please wait…'
-      : 'Saving your answer…'
-    : aiSpeaking
-      ? noAnswerNotice
-        ? `${interviewerName} is checking in — just start talking to answer`
-        : `${interviewerName} is speaking — you can answer now or when the question ends`
-      : !micOn
-        ? 'You’re muted — unmute to answer, or type your answer'
-        : sttPhase === 'capturing'
-          ? 'Listening to your answer…'
-          : sttPhase === 'transcribing'
-            ? slowTranscribe
-              ? 'Processing your answer…'
-              : 'Got that — still listening'
-            : listening
-              ? 'Your turn — answer when you’re ready, and pause when you’re done'
-              : `Live call with ${interviewerName}`
+      ? ENDING_COUNTDOWN_LABEL
+      : advancing
+        ? slowSave
+          ? 'Still saving — your connection is slow, please wait…'
+          : 'Saving your answer…'
+        : aiSpeaking
+          ? noAnswerNotice
+            ? `${interviewerName} is checking in — just start talking to answer`
+            : `${interviewerName} is speaking — you can answer now or when the question ends`
+          : !micOn
+            ? 'You’re muted — unmute to answer, or type your answer'
+            : sttPhase === 'capturing'
+              ? 'Listening to your answer…'
+              : sttPhase === 'transcribing'
+                ? slowTranscribe
+                  ? 'Processing your answer…'
+                  : 'Got that — still listening'
+                : listening
+                  ? 'Your turn — answer when you’re ready, and pause when you’re done'
+                  : `Live call with ${interviewerName}`
 
   const canSubmit =
     !closingTurn &&
@@ -2704,13 +3319,12 @@ export function InterviewPage() {
             </span>
             {!skipCamera && (
               <span
-                className={`${styles.faceBadgeInline} ${
-                  faceStatus.severity === 'ok'
-                    ? styles.faceOk
-                    : faceStatus.severity === 'warn'
-                      ? styles.faceWarn
-                      : styles.faceBlock
-                }`}
+                className={`${styles.faceBadgeInline} ${faceStatus.severity === 'ok'
+                  ? styles.faceOk
+                  : faceStatus.severity === 'warn'
+                    ? styles.faceWarn
+                    : styles.faceBlock
+                  }`}
               >
                 {faceStatus.label}
               </span>
@@ -2787,13 +3401,63 @@ export function InterviewPage() {
               <div className={styles.previewCard}>
                 <div className={styles.previewFrame}>
                   {streamReady && camOn ? (
-                    <video
-                      ref={bindLobbyVideo}
-                      className={styles.previewVideo}
-                      autoPlay
-                      muted
-                      playsInline
-                    />
+                    <>
+                      <video
+                        ref={bindLobbyVideo}
+                        className={styles.previewVideo}
+                        autoPlay
+                        muted
+                        playsInline
+                      />
+                      {!skipCamera && (
+                        <div
+                          className={`${styles.framingOverlay} ${
+                            faceFraming.tone === 'green'
+                              ? styles.framingGreen
+                              : faceFraming.tone === 'red'
+                                ? styles.framingRed
+                                : styles.framingAmber
+                          }`}
+                          aria-hidden="true"
+                        >
+                          <svg
+                            className={styles.framingSvg}
+                            viewBox="0 0 320 200"
+                            preserveAspectRatio="xMidYMid slice"
+                          >
+                            <defs>
+                              <mask id="lobby-face-cutout">
+                                <rect x="0" y="0" width="320" height="200" fill="white" />
+                                <ellipse cx="160" cy="88" rx="48" ry="62" fill="black" />
+                              </mask>
+                            </defs>
+                            <rect
+                              x="0"
+                              y="0"
+                              width="320"
+                              height="200"
+                              className={styles.framingScrim}
+                              mask="url(#lobby-face-cutout)"
+                            />
+                            <ellipse
+                              cx="160"
+                              cy="88"
+                              rx="48"
+                              ry="62"
+                              className={styles.framingHeadOutline}
+                            />
+                            <path
+                              d="M 88 198 C 94 166, 122 154, 160 154 C 198 154, 226 166, 232 198"
+                              className={styles.framingShouldersOutline}
+                            />
+                          </svg>
+                          <div className={styles.framingPill} role="status" aria-live="polite">
+                            <span className={styles.framingPillDot} />
+                            <span>{faceFraming.title}</span>
+                          </div>
+                        </div>
+                      )}
+                    </>
                   ) : (
                     <div className={styles.previewEmpty}>
                       <div className={styles.emptyOrb}>You</div>
@@ -2815,6 +3479,7 @@ export function InterviewPage() {
                     {speechSupported || moonshineSttLoading ? 'Voice answers' : 'Typed answers'}
                   </span>
                   <span className={ttsSupported ? styles.ok : styles.warn}>Interviewer&apos;s voice</span>
+                  {roomNoiseNotice ? <span className={styles.ok}>{roomNoiseNotice}</span> : null}
                 </div>
 
                 <div className={styles.lobbyActions}>
@@ -2875,17 +3540,43 @@ export function InterviewPage() {
                         <Link to="/pricing/retake">See retake options</Link>
                       </>
                     ) : null}
+                    {readinessBlocked ? (
+                      <>
+                        {' '}
+                        <Link to={readinessRedirect}>
+                          {readinessHasResume
+                            ? 'Complete onboarding profile'
+                            : 'Upload resume & complete onboarding'}
+                        </Link>
+                      </>
+                    ) : null}
                   </p>
                 )}
+                {!syncingReadinessProfile &&
+                  !interviewReadiness.ready &&
+                  !retakePaymentRequired &&
+                  !deviceError && (
+                    <div
+                      role="alert"
+                      className="ds-alert ds-alert--warning"
+                      data-testid="interview-readiness-gate"
+                    >
+                      <span>{interviewReadiness.message}</span>{' '}
+                      <Link to={interviewReadiness.redirectTo}>
+                        {interviewReadiness.reason === 'incomplete_onboarding'
+                          ? 'Complete onboarding profile'
+                          : 'Upload resume & complete onboarding'}
+                      </Link>
+                    </div>
+                  )}
                 {!skipCamera && (
                   <div
-                    className={`${styles.faceBadge} ${
-                      faceStatus.severity === 'ok'
-                        ? styles.faceOk
-                        : faceStatus.severity === 'warn'
-                          ? styles.faceWarn
-                          : styles.faceBlock
-                    }`}
+                    className={`${styles.faceBadge} ${faceStatus.severity === 'ok'
+                      ? styles.faceOk
+                      : faceStatus.severity === 'warn'
+                        ? styles.faceWarn
+                        : styles.faceBlock
+                      }`}
                     role="status"
                   >
                     <span className={styles.faceDot} aria-hidden="true" />
@@ -3033,30 +3724,29 @@ export function InterviewPage() {
                     {retakePaymentRequired
                       ? 'Choose a retake above to take another interview.'
                       : scheduledInviteAccess?.status === 'too_early'
-                      ? `Your interview is booked for ${
-                          slotStoredInvite?.scheduledStart
-                            ? new Date(slotStoredInvite.scheduledStart).toLocaleString(undefined, {
-                                weekday: 'short',
-                                day: 'numeric',
-                                month: 'short',
-                                hour: 'numeric',
-                                minute: '2-digit',
-                              })
-                            : 'your scheduled time'
+                        ? `Your interview is booked for ${slotStoredInvite?.scheduledStart
+                          ? new Date(slotStoredInvite.scheduledStart).toLocaleString(undefined, {
+                            weekday: 'short',
+                            day: 'numeric',
+                            month: 'short',
+                            hour: 'numeric',
+                            minute: '2-digit',
+                          })
+                          : 'your scheduled time'
                         }. It opens in ${formatSlotCountdown(slotMsLeft ?? 0)}.`
-                      : scheduledInviteAccess?.status === 'expired'
-                        ? 'Your interview window has ended. Ask your recruiter for a new invite link.'
-                        : faceBlocks
-                          ? faceStatus.issue === 'multi_person'
-                            ? 'Only you should be on camera.'
-                            : faceStatus.issue === 'looking_away'
-                              ? 'Face the camera to join.'
-                              : 'Sit in front of the camera so we can see your face.'
-                          : !streamReady
-                            ? 'Allow your camera and microphone to join.'
-                            : !skipCamera && faceStatus.faceCount !== 1
-                              ? 'Sit in front of the camera so we can see your face.'
-                              : 'Tick the box above to join.'}
+                        : scheduledInviteAccess?.status === 'expired'
+                          ? 'Your interview window has ended. Ask your recruiter for a new invite link.'
+                          : faceBlocks
+                            ? faceStatus.issue === 'multi_person'
+                              ? 'Only you should be on camera.'
+                              : faceStatus.issue === 'looking_away'
+                                ? 'Face the camera to join.'
+                                : 'Sit in front of the camera so we can see your face.'
+                            : !streamReady
+                              ? 'Allow your camera and microphone to join.'
+                              : !skipCamera && (faceStatus.faceCount !== 1 || !framingStable)
+                                ? faceFraming.hint
+                                : 'Tick the box above to join.'}
                   </p>
                 )}
               </div>
@@ -3079,15 +3769,14 @@ export function InterviewPage() {
             />
             {(faceBlocks || (faceWarnOnly && faceStatus.issue !== 'multi_person') || interviewBanned) && (
               <div
-                className={`${styles.proctorBanner} ${
-                  faceStatus.severity === 'ban' ||
+                className={`${styles.proctorBanner} ${faceStatus.severity === 'ban' ||
                   faceStatus.issue === 'multi_person' ||
                   interviewBanned
-                    ? styles.proctorBan
-                    : faceStatus.severity === 'block'
-                      ? styles.proctorBlock
-                      : styles.proctorWarn
-                }`}
+                  ? styles.proctorBan
+                  : faceStatus.severity === 'block'
+                    ? styles.proctorBlock
+                    : styles.proctorWarn
+                  }`}
                 role="alert"
               >
                 <strong>
@@ -3137,13 +3826,23 @@ export function InterviewPage() {
 
                 <div className={styles.ccBox}>
                   <p>{question.text}</p>
-                  {(noAnswerNotice || skipCountdown !== null) && (
+                  {(noAnswerNotice || skipCountdown !== null) ? (
                     <p className={styles.noAnswerNotice} role="status" aria-live="polite">
                       {skipCountdown !== null
                         ? `I haven’t heard an answer yet — moving to the next question in ${skipCountdown} s. Start speaking to answer.`
                         : noAnswerNotice}
                     </p>
-                  )}
+                  ) : !closingTurn &&
+                    !advancing &&
+                    !aiSpeaking &&
+                    sttPhase === 'idle' &&
+                    !endingCountdown &&
+                    draft.trim() &&
+                    countWords(draft) < MIN_ANSWER_WORDS ? (
+                    <p className={styles.noAnswerNotice} role="status">
+                      Keep speaking to add a few more details, or click Submit answer now when finished.
+                    </p>
+                  ) : null}
                 </div>
 
                 <div className={styles.youLabel}>
@@ -3182,6 +3881,7 @@ export function InterviewPage() {
                   onChange={(e) => {
                     const value = e.target.value
                     setDraft(value)
+                    draftRef.current = value
                     // Typing is activity (no "haven't heard you" warning), and spoken words are added after the typed
                     // text instead of replacing it.
                     typedDraftRef.current = value.trim().length > 0
@@ -3318,8 +4018,21 @@ export function InterviewPage() {
           </motion.section>
         )}
 
-        {/* stage === 'analyzing' renders nothing: finish() hands off to /interview/complete within ~1.5s and the
-            scoring, recording upload and report work continue in the background. */}
+        {stage === 'analyzing' && (
+          <motion.section
+            key="analyzing"
+            className={styles.lobby}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            role="status"
+            aria-live="polite"
+            style={{ textAlign: 'center', padding: '48px 20px' }}
+          >
+            <p className={styles.eyebrow}>Wrapping up</p>
+            <h2>Saving your responses and preparing your report…</h2>
+          </motion.section>
+        )}
 
         {stage === 'results' && result && (
           <motion.section

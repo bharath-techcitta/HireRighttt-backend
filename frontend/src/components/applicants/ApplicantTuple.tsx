@@ -3,8 +3,6 @@ import {
   experienceLabel,
   interviewProgressLabel,
   keywordSnippet,
-  proctorFlagBreakdown,
-  proctorNotes,
   availabilityLabel,
   sourceLabel,
   type IndexedApplicant,
@@ -52,19 +50,6 @@ type Props = {
 function absoluteDate(iso: string): string {
   const d = new Date(iso)
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
-}
-
-function flagSummary(row: IndexedApplicant): string {
-  const breakdown = proctorFlagBreakdown(row.applicant)
-  if (breakdown.length) return `Proctoring flags: ${breakdown.join(', ')}`
-  const counts = row.applicant.interviewResult?.integrity?.proctoring?.counts
-  if (!counts) return `${row.flags} proctoring flag${row.flags === 1 ? '' : 's'}`
-  const parts = [
-    counts.lookingSide ? `${counts.lookingSide} looking away` : '',
-    counts.multiplePeople ? `${counts.multiplePeople} another person` : '',
-    counts.noFace ? `${counts.noFace} no face` : '',
-  ].filter(Boolean)
-  return parts.length ? `Proctoring flags: ${parts.join(', ')}` : `${row.flags} proctoring flags`
 }
 
 /** One result: who, what they know and how they interviewed, with the recruiter's actions. No contact details here. */
@@ -138,7 +123,7 @@ export const ApplicantTuple = memo(function ApplicantTuple({
 
   return (
     <article
-      className={`${styles.tuple} ${active ? styles.tupleActive : ''} ${selected ? styles.tupleSelected : ''}`}
+      className={`${styles.tuple} ${directory ? styles.tupleCard : ''} ${active ? styles.tupleActive : ''} ${selected ? styles.tupleSelected : ''}`}
       aria-labelledby={`tuple-name-${a.id}`}
       aria-current={active ? 'true' : undefined}
       onClick={onCardClick}
@@ -147,6 +132,17 @@ export const ApplicantTuple = memo(function ApplicantTuple({
       <label className={styles.tupleCheck}>
         <input type="checkbox" checked={selected} onChange={() => onToggleSelect(a.id)} aria-label={`Select ${name}`} />
       </label>
+
+      {directory ? (
+        <span className={styles.avatarBadge} aria-hidden="true">
+          {(name || 'C')
+            .split(/\s+/)
+            .filter(Boolean)
+            .slice(0, 2)
+            .map((p) => p[0]?.toUpperCase() || '')
+            .join('') || 'C'}
+        </span>
+      ) : null}
 
       <div className={styles.tupleMain}>
         <h3 className={styles.tupleHead}>
@@ -297,32 +293,6 @@ export const ApplicantTuple = memo(function ApplicantTuple({
             ) : (
               '—'
             )}
-          </dd>
-        </div>
-        )}
-        {directory && row.interview !== 'completed' ? null : (
-        <div>
-          <dt>Proctoring</dt>
-          <dd>
-            {row.interview !== 'completed' ? (
-              '—'
-            ) : row.flags > 0 ? (
-              <span className={styles.flagText} title={flagSummary(row)}>
-                <HrIcon name="warning" size={12} /> {row.flags} flag{row.flags === 1 ? '' : 's'}
-                {/* The breakdown for keyboard and screen-reader users too, not only the mouse tooltip. */}
-                <span className="ds-sr-only">. {flagSummary(row)}</span>
-              </span>
-            ) : (
-              <span className={styles.cleanText}>No flags</span>
-            )}
-            {row.interview === 'completed'
-              ? proctorNotes(row.applicant).map((note) => (
-                  <span key={note} className={styles.flagText} data-testid="proctor-note">
-                    {' · '}
-                    {note}
-                  </span>
-                ))
-              : null}
           </dd>
         </div>
         )}

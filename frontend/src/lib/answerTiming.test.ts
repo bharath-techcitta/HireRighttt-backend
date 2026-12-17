@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest'
 import { lastVoicedAt, VAD_REDEMPTION_MS } from './answerTiming'
 import {
   ENDING_COUNTDOWN_MS,
+  SPEECH_SETTLE_MS,
   UNFINISHED_SILENCE_MS,
   answerTickWakeAt,
   looksUnfinished,
   answerClockRunning,
   answerDoneCommand,
   decideAnswerTick,
+  effectiveLastSpeechAt,
   isClosingQuestionAt,
   isEndInterviewRequest,
   silenceAdvanceMs,
@@ -172,5 +174,35 @@ describe('ending the whole interview', () => {
   it('does not end the interview because an answer contains "that\'s all" or "I\'m done"', () => {
     expect(isEndInterviewRequest("I wrote the migration and that's all I handled there, the rest was the team")).toBe(false)
     expect(isEndInterviewRequest("Once I'm done with testing I deploy through the pipeline to staging")).toBe(false)
+  })
+})
+
+describe('effectiveLastSpeechAt post-transcript settle grace', () => {
+  it('preserves fast captureEndedAt when STT returns quickly, and clamps slow STT responses so candidates still get SPEECH_SETTLE_MS', () => {
+    expect(effectiveLastSpeechAt(10_000, 10_800)).toBe(10_000)
+    expect(effectiveLastSpeechAt(10_000, 14_000)).toBe(14_000 - SPEECH_SETTLE_MS)
+  })
+})
+
+describe('short fragment wake scheduling & extended completion commands', () => {
+  it('returns 0 from answerTickWakeAt instead of a past timestamp when <6 words were already spoken', () => {
+    const AT = 1_000_000
+    const spoke = AT + 4_000
+    expect(
+      answerTickWakeAt({
+        now: spoke + 20_000,
+        transcript: 'Sure, at my last',
+        sttPhase: 'idle',
+        lastSpeechAt: spoke,
+        answerWindowStartedAt: AT,
+        nudged: false,
+      }),
+    ).toBe(0)
+  })
+
+  it('recognizes natural transition phrases without eating the spoken answer', () => {
+    expect(answerDoneCommand('I solved it with Redis. Go to the next question please.')).toBe('I solved it with Redis.')
+    expect(answerDoneCommand("Cached sessions in Redis. That's it")).toBe('Cached sessions in Redis.')
+    expect(answerDoneCommand('Skip this one')).toBe('')
   })
 })

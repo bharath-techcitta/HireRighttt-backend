@@ -132,6 +132,7 @@ export function mapOrgCandidate(c: OrgCandidateRecord): EmployerApplicant {
     candidateName: c.candidateName || c.candidateEmail,
     candidateEmail: c.candidateEmail,
     candidatePhone: c.candidatePhone || '',
+    currentLocation: c.candidateLocation || '',
     role: c.candidateRole || '',
     currentRole: c.currentRole || '',
     whoAreYou: c.whoAreYou || '',
@@ -156,7 +157,7 @@ export function mapOrgCandidate(c: OrgCandidateRecord): EmployerApplicant {
     // Statuses arrive as labels ("New", "In Review", "Shortlisted"), like the row's own status.
     ...(c.applications?.length ? { applications: c.applications } : {}),
     ...(c.interviewJobId !== undefined ? { interviewJobId: c.interviewJobId } : {}),
-  }
+  } as EmployerApplicant
 }
 
 export function resumeDisplayLabel(app: EmployerApplicant): string {
@@ -203,7 +204,7 @@ export function downloadResumeFile(app: EmployerApplicant) {
 
 export function hireRightReportPdfName(candidateName: string): string {
   const base = candidateName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-  return `${base || 'candidate'}-hireright-report.pdf`
+  return `${base || 'candidate'}-fyntalent-report.pdf`
 }
 
 /** "6" → "6 yrs" for the report header; anything already worded ("4 years", "Fresher") is kept. */
