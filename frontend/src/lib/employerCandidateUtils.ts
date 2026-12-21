@@ -132,11 +132,21 @@ export function mapOrgCandidate(c: OrgCandidateRecord): EmployerApplicant {
     candidateName: c.candidateName || c.candidateEmail,
     candidateEmail: c.candidateEmail,
     candidatePhone: c.candidatePhone || '',
-    currentLocation: c.candidateLocation || '',
+    currentLocation: c.currentLocation || c.candidateLocation || '',
     role: c.candidateRole || '',
     currentRole: c.currentRole || '',
     whoAreYou: c.whoAreYou || '',
+    ...(c.experienceSummary ? { experienceSummary: c.experienceSummary } : {}),
+    ...(c.keyStrengths ? { keyStrengths: c.keyStrengths } : {}),
+    ...(c.workMode ? { workMode: c.workMode } : {}),
+    ...(c.salaryExpectation ? { salaryExpectation: c.salaryExpectation } : {}),
+    ...(c.preferredLocations?.length ? { preferredLocations: c.preferredLocations } : {}),
+    ...(c.preferredRoles?.length ? { preferredRoles: c.preferredRoles } : {}),
     ...(c.workExperiences?.length ? { workExperiences: c.workExperiences } : {}),
+    ...(c.education?.length ? { education: c.education } : {}),
+    ...(c.certifications?.length ? { certifications: c.certifications } : {}),
+    ...(c.achievements?.length ? { achievements: c.achievements } : {}),
+    ...(c.awards?.length ? { awards: c.awards } : {}),
     ...(c.interviewSessionStatus ? { interviewSessionStatus: c.interviewSessionStatus } : {}),
     experienceYears: c.experienceYears || '',
     noticePeriod: c.noticePeriod || '',
@@ -204,7 +214,7 @@ export function downloadResumeFile(app: EmployerApplicant) {
 
 export function hireRightReportPdfName(candidateName: string): string {
   const base = candidateName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-  return `${base || 'candidate'}-hireright-report.pdf`
+  return `${base || 'candidate'}-fyntalent-report.pdf`
 }
 
 /** "6" → "6 yrs" for the report header; anything already worded ("4 years", "Fresher") is kept. */

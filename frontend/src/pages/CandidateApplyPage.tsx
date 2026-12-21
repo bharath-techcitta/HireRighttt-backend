@@ -27,15 +27,51 @@ import { syncProfileToApi } from '../lib/apiSession'
 import { HrIcon } from '../components/HrIcon'
 import { isJobClosedError, resolvePublicJob } from '../lib/resolvePublicJob'
 import { vendorJobToEmployerJob } from '../lib/employerCandidateUtils'
-import { applyToPublicJob } from '../lib/vendorApi'
+import { applyToPublicJob, fetchOpenJobs, type VendorJob } from '../lib/vendorApi'
 import { ensureApiSession } from '../lib/apiSession'
 import { apiHealth } from '../lib/api'
 import { isValidPhone, normalizePhone } from '../lib/phone'
-import { canonicalJobPath, companySlugMatches, slugifyCompany } from '../lib/jobLink'
+import { buildApplyPath, canonicalJobPath, companySlugMatches, slugifyCompany } from '../lib/jobLink'
+import { parseJobDescriptionSections, pickSimilarJobs } from '../lib/jobText'
 import { setPendingJob } from '../lib/pendingJobApply'
 import styles from './CandidateApplyPage.module.css'
 import { writeTargetJob } from '../lib/targetJob'
 import { storeApplyResumeFile } from '../lib/resumeUploadApi'
+
+function stripLeadingJdBoilerplate(jd: string): string {
+  const lines = String(jd || '').split(/\r?\n/)
+  const out: string[] = []
+  let inLeadMeta = true
+  for (const raw of lines) {
+    const t = raw.trim()
+    if (inLeadMeta) {
+      if (!t) continue
+      if (
+        /^job\s+description\s*[–—\-:]/i.test(t) ||
+        /^(job\s*title|role|experience|location)\s*:/i.test(t)
+      ) {
+        continue
+      }
+      inLeadMeta = false
+    }
+    out.push(raw)
+  }
+  return out.join('\n').trim() || String(jd || '').trim()
+}
+
+function formatPostedDate(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
+}
+
+function formatExperienceValue(raw?: string): string {
+  const v = String(raw || '').trim()
+  if (!v) return '—'
+  if (/^\d+(?:\s*[-–]\s*\d+)?$/.test(v)) return `${v} yrs`
+  return v
+}
 
 /** Signed-in people get the app's own nav and footer; visitors get the same chrome as the rest of the public site. */
 function ApplyNav() {
@@ -85,7 +121,10 @@ export function CandidateApplyPage() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const lastExtractRef = useRef<ResumeExtract | null>(null)
+  const applySectionRef = useRef<HTMLDivElement | null>(null)
   const [applyConsent, setApplyConsent] = useState(false)
+  const [copiedLink, setCopiedLink] = useState(false)
+  const [otherOpenJobs, setOtherOpenJobs] = useState<VendorJob[]>([])
   const [atsSummary, setAtsSummary] = useState<{
     atsScore: number
     jdMatchScore: number
@@ -134,6 +173,27 @@ export function CandidateApplyPage() {
       cancelled = true
     }
   }, [code, companySlug, navigate, sessionUser?.email])
+
+  useEffect(() => {
+    if (!signedInCandidate) return
+    let cancelled = false
+    void fetchOpenJobs({ summary: true, scope: 'all', limit: 20 })
+      .then((res) => {
+        if (!cancelled) setOtherOpenJobs(res.jobs || [])
+      })
+      .catch(() => {
+        /* optional similar jobs section */
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [signedInCandidate])
+
+  useEffect(() => {
+    if (!copiedLink) return
+    const t = window.setTimeout(() => setCopiedLink(false), 2000)
+    return () => window.clearTimeout(t)
+  }, [copiedLink])
 
   /** Remember this job, then sign up / log in. Onboarding (or the return trip) completes the application. */
   function startAuth(path: '/signup' | '/login') {
@@ -390,71 +450,219 @@ export function CandidateApplyPage() {
     )
   }
 
+  function handleHeaderApply() {
+    if (atsSummary) {
+      navigate('/interview')
+      return
+    }
+    const target = applySectionRef.current
+    if (!target) return
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+    target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' })
+    window.setTimeout(() => {
+      const focusable = target.querySelector<HTMLElement>(
+        signedInCandidate ? '#apply-phone, #apply-name' : 'button, a[href]',
+      )
+      focusable?.focus({ preventScroll: true })
+    }, reduced ? 0 : 280)
+  }
+
+  async function copyShareLink() {
+    const url = typeof window !== 'undefined' ? window.location.href : ''
+    if (!url) return
+    try {
+      await navigator.clipboard.writeText(url)
+      setCopiedLink(true)
+    } catch {
+      /* ignore clipboard refusal */
+    }
+  }
+
+  const jdSections = parseJobDescriptionSections(stripLeadingJdBoilerplate(job.jobDescription || ''))
+  const postedLabel = formatPostedDate(job.createdAt)
+  const expLabel = formatExperienceValue(job.experienceLevel)
+  const alreadyApplied = getApplications().some(
+    (app) => app.jobId === job.id || (code && app.shareableCode === code),
+  )
+  const similarJobs = pickSimilarJobs(
+    {
+      id: job.id,
+      title: job.title,
+      skillTags: job.requiredSkills || [],
+      location: job.location || '',
+    },
+    otherOpenJobs.map((oj) => ({
+      ...oj,
+      skillTags: oj.requiredSkills || [],
+      location: oj.location || '',
+    })),
+    4,
+  )
+
   return (
     <div className={styles.page}>
       <ApplyNav />
+
+      {/* ── Top warm header matching Job Detail reference ── */}
+      <section className={styles.detailHero} aria-labelledby="apply-job-title">
+        <div className={styles.detailHeroInner}>
+          <div className={styles.detailBackRow}>
+            <button
+              type="button"
+              className={styles.detailBackBtn}
+              onClick={() => navigate(signedInCandidate ? '/jobs' : '/')}
+            >
+              {signedInCandidate ? '← Back to Job List' : '← Back to Home'}
+            </button>
+          </div>
+
+          <div className={styles.detailHeroCenter}>
+            <p className={styles.detailCompany}>{job.company}</p>
+            <h1 id="apply-job-title" className={styles.detailTitle}>
+              {job.title}
+            </h1>
+
+            <div className={styles.detailMetaRow}>
+              <span className={styles.detailMetaItem}>
+                <HrIcon name="map-pin" size={15} />
+                {job.location || 'Remote'}
+              </span>
+              <span className={styles.detailMetaItem}>
+                <HrIcon name="briefcase" size={15} />
+                {expLabel}
+              </span>
+              {job.roleTrack ? (
+                <span className={styles.detailMetaItem}>
+                  <HrIcon name="target" size={15} />
+                  {job.roleTrack}
+                </span>
+              ) : null}
+              <span className={styles.detailMetaItem}>
+                <HrIcon name="lock" size={14} />
+                Private job invitation
+              </span>
+            </div>
+
+            <div className={styles.detailHeroCta}>
+              <button type="button" className={styles.detailApplyBtn} onClick={handleHeaderApply}>
+                {atsSummary ? 'Continue to AI interview' : alreadyApplied ? 'Update application' : 'Apply Now'}
+                <HrIcon name="arrow-up-right" size={15} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <motion.main
         className={styles.shell}
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         transition={{ duration: 0.2 }}
       >
-        <section className={styles.card} aria-labelledby="apply-job-title">
-          <header className={styles.jobHeader}>
-            <h1 id="apply-job-title" className={styles.title}>
-              {job.title}
-            </h1>
-            <p className={styles.company}>
-              <HrIcon name="building" size={16} />
-              <span>
-                {job.company} · Private job invitation
-              </span>
-            </p>
-          </header>
+        {/* ── 2-column Job Description + Sticky Company Card ── */}
+        <div className={styles.detailGrid}>
+          <div className={styles.detailMain}>
+            <div className={styles.detailHeadRow}>
+              <h2>Job descriptions</h2>
+              <button
+                type="button"
+                className={styles.detailShareBtn}
+                onClick={() => void copyShareLink()}
+              >
+                <HrIcon name={copiedLink ? 'check' : 'link'} size={14} />
+                <span>{copiedLink ? 'Link copied' : 'Copy job link'}</span>
+              </button>
+            </div>
 
-          <dl className={styles.facts}>
-            <div className={styles.fact}>
-              <dt>
-                <HrIcon name="map-pin" size={16} /> Location
-              </dt>
-              <dd>{job.location || '—'}</dd>
-            </div>
-            <div className={styles.fact}>
-              <dt>
-                <HrIcon name="briefcase" size={16} /> Experience
-              </dt>
-              <dd>{job.experienceLevel || '—'}</dd>
-            </div>
-            <div className={styles.fact}>
-              <dt>
-                <HrIcon name="target" size={16} /> Track
-              </dt>
-              <dd>{job.roleTrack || '—'}</dd>
-            </div>
-          </dl>
-
-          {job.requiredSkills && job.requiredSkills.length > 0 && (
-            <div className={styles.skillsBlock}>
-              <h2 className={styles.subTitle}>Required skills</h2>
-              <ul className={styles.tagList}>
-                {job.requiredSkills.map((sk) => (
-                  <li key={sk} className={styles.tag}>
-                    {sk}
-                  </li>
+            {jdSections.length > 0 ? (
+              <div className={styles.detailSections}>
+                {jdSections.map((sec, idx) => (
+                  <section key={`${sec.title}-${idx}`} className={styles.detailSection}>
+                    <h3>{sec.title}</h3>
+                    {sec.paragraphs.map((p, pIdx) => (
+                      <p key={pIdx} className={styles.detailPara}>
+                        {p}
+                      </p>
+                    ))}
+                    {sec.bullets.length > 0 ? (
+                      <ul className={styles.detailBullets}>
+                        {sec.bullets.map((b, bIdx) => (
+                          <li key={bIdx}>{b}</li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </section>
                 ))}
-              </ul>
-            </div>
-          )}
+              </div>
+            ) : null}
 
-          {job.jobDescription && (
-            <div className={styles.jdBlock}>
-              <h2 className={styles.subTitle}>Job description and requirements</h2>
-              <p className={styles.jdText}>{job.jobDescription}</p>
-            </div>
-          )}
-        </section>
+            {job.requiredSkills && job.requiredSkills.length > 0 ? (
+              <section className={styles.detailSection} style={{ marginTop: 24 }}>
+                <h3>Required skills</h3>
+                <ul className={styles.tagList}>
+                  {job.requiredSkills.map((sk) => (
+                    <li key={sk} className={styles.tag}>
+                      {sk}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
 
-        {atsSummary ? (
+            <div className={styles.detailBottomBar}>
+              <button type="button" className={styles.detailApplyBtn} onClick={handleHeaderApply}>
+                {atsSummary ? 'Continue to AI interview' : alreadyApplied ? 'Update application' : 'Apply Now'}
+                <HrIcon name="arrow-up-right" size={15} />
+              </button>
+              <button
+                type="button"
+                className={styles.detailShareBtn}
+                onClick={() => void copyShareLink()}
+              >
+                <HrIcon name={copiedLink ? 'check' : 'link'} size={14} />
+                <span>{copiedLink ? 'Link copied' : 'Copy link'}</span>
+              </button>
+            </div>
+          </div>
+
+          <aside className={styles.detailSide} aria-label="Company and job details">
+            <div className={styles.sideCard}>
+              <span className={styles.sideLogo} aria-hidden="true">
+                {(job.company || 'HR').slice(0, 2).toUpperCase()}
+              </span>
+              <h3 className={styles.sideCompany}>{job.company}</h3>
+              <dl className={styles.sideFacts}>
+                <div>
+                  <dt>Location:</dt>
+                  <dd>{job.location || '—'}</dd>
+                </div>
+                <div>
+                  <dt>Experience:</dt>
+                  <dd>{expLabel}</dd>
+                </div>
+                {job.roleTrack ? (
+                  <div>
+                    <dt>Track:</dt>
+                    <dd>{job.roleTrack}</dd>
+                  </div>
+                ) : null}
+                {postedLabel ? (
+                  <div>
+                    <dt>Job Posted:</dt>
+                    <dd>{postedLabel}</dd>
+                  </div>
+                ) : null}
+                <div>
+                  <dt>Access:</dt>
+                  <dd>Private job invitation</dd>
+                </div>
+              </dl>
+            </div>
+          </aside>
+        </div>
+
+        <div id="apply-action-section" ref={applySectionRef} className={styles.applySectionAnchor}>
+          {atsSummary ? (
           <section className={styles.card} aria-labelledby="apply-result-title">
             <div className={styles.resultHeader}>
               <span className={styles.resultIcon} aria-hidden="true">
@@ -531,7 +739,7 @@ export function CandidateApplyPage() {
               Sign in to apply
             </h2>
             <p className={styles.sectionSub}>
-              Your application, resume and HireRighttt interview stay together in your candidate account. New
+              Your application, resume and FynTalent interview stay together in your candidate account. New
               here? Create a free account; after a short profile setup your application is sent automatically.
             </p>
             <div className={styles.actions}>
@@ -665,7 +873,7 @@ export function CandidateApplyPage() {
                   required
                 />
                 <span>
-                  I consent to HireRighttt sharing my name, contact details, and resume with the employer for this
+                  I consent to FynTalent sharing my name, contact details, and resume with the employer for this
                   job, and processing my data as described in the <Link to="/privacy">Privacy Policy</Link>.
                 </span>
               </label>
@@ -695,6 +903,59 @@ export function CandidateApplyPage() {
             </form>
           </section>
         )}
+        </div>
+
+        {similarJobs.length > 0 ? (
+          <section className={styles.similarSection} aria-labelledby="apply-similar-heading">
+            <h2 id="apply-similar-heading">Similar Jobs</h2>
+            <div className={styles.similarList}>
+              {similarJobs.map((sim) => {
+                const simPath = buildApplyPath(sim.company, sim.shareableCode)
+                const simExp = formatExperienceValue(sim.experienceLevel)
+                const simPosted = formatPostedDate(sim.createdAt)
+                return (
+                  <article key={sim.id} className={styles.similarCard}>
+                    <div className={styles.similarTop}>
+                      <div className={styles.similarHead}>
+                        <span className={styles.similarCompany}>{sim.company}</span>
+                        <h3>{sim.title}</h3>
+                        <div className={styles.similarMeta}>
+                          <span>
+                            <HrIcon name="briefcase" size={14} /> {simExp}
+                          </span>
+                          {sim.location ? (
+                            <span>
+                              <HrIcon name="map-pin" size={14} /> {sim.location}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                      <div className={styles.similarRight}>
+                        <span className={styles.similarLogo} aria-hidden="true">
+                          {(sim.company || 'HR').slice(0, 2).toUpperCase()}
+                        </span>
+                        {simPosted ? <span className={styles.similarDate}>{simPosted}</span> : null}
+                      </div>
+                    </div>
+                    <div className={styles.similarFoot}>
+                      <Link to={simPath} className={styles.similarViewBtn}>
+                        View Job
+                      </Link>
+                      <span className={styles.similarType}>
+                        {/remote/i.test(sim.location || '') ? 'Remote' : 'Full Time'}
+                      </span>
+                    </div>
+                  </article>
+                )
+              })}
+            </div>
+            <div className={styles.similarMoreWrap}>
+              <Link to="/jobs" className={styles.secondaryBtn}>
+                View more jobs
+              </Link>
+            </div>
+          </section>
+        ) : null}
       </motion.main>
       <ApplyFooter />
     </div>

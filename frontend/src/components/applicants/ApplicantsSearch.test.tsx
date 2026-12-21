@@ -321,6 +321,86 @@ describe('Applicant drawer', () => {
     expect(html).not.toContain('data-testid="profile-projects"')
   })
 
+  it('renders structured profile analysis fields, hiring progress, score pillars, and deduplicates achievements', () => {
+    const structured = app({
+      id: 'bk',
+      jobId: '',
+      jobTitle: '',
+      recordSource: 'platform',
+      candidateName: 'Bharath Test',
+      candidateEmail: 'bharath@example.com',
+      candidatePhone: '919000000010',
+      experienceYears: '0 – 1 Years',
+      resumeText: 'bharath@example.com',
+      experienceSummary: 'AI Associate Engineer building RAG workflows.',
+      keyStrengths: 'Python, FastAPI, pgvector',
+      workExperiences: [
+        {
+          jobTitle: 'AI Associate Engineer',
+          company: 'Techcitta Software Private Limited',
+          startDate: 'July 2026',
+          endDate: 'Present',
+          location: 'Hyderabad, India',
+          employmentType: 'Full-time',
+          currentlyWorking: true,
+          responsibilities: '• Built a corporate chatbot using Generative AI and RAG. • Deployed React frontend on AWS Amplify.',
+        },
+      ],
+      education: [{ degree: 'Bachelor of Technology', institution: 'Test Institute', startYear: '2022', endYear: '2026' }],
+      certifications: [{ name: 'Data Science', organization: 'Mue.Ai' }],
+      achievements: ['Built a corporate chatbot using Generative AI and RAG.', 'Won internal AI hackathon 2026.'],
+      aiScore: 43,
+      interviewResult: {
+        overall: 43,
+        date: '2026-12-10T07:04:11.000Z',
+        resumeFitScore: 100,
+        categories: [
+          { id: 'domain_command', label: 'Domain Command', score: 58 },
+          { id: 'analytical_thinking', label: 'Analytical Thinking', score: 37 },
+          { id: 'applied_execution', label: 'Applied Execution', score: 43 },
+          { id: 'narrative_poise', label: 'Narrative Poise', score: 31 },
+        ],
+        strengths: ['Solid RAG workflow familiarity'],
+        improvements: ['Tighten narrative clarity'],
+        answers: [],
+        scorecard: {
+          sessionStats: {
+            interviewType: 'AI Associate Engineer · Adaptive AI Interview',
+            questionCount: 7,
+            durationMinutes: 12,
+            overallInterviewScore: 43,
+          },
+        },
+      } as never,
+    })
+    const html = render('/employer/candidates?applicant=bk', { mode: 'candidates', applicants: [structured] })
+    expect(html).toContain('data-testid="profile-progress"')
+    expect(html).toContain('Hiring progress')
+    expect(html).toContain('AI Associate Engineer building RAG workflows.')
+    expect(html).toContain('Python, FastAPI, pgvector')
+    expect(html).toContain('Techcitta Software Private Limited')
+    expect(html).toContain('Deployed React frontend on AWS Amplify.')
+    expect(html).toContain('Test Institute')
+    expect(html).toContain('Bachelor of Technology')
+    expect(html).toContain('Mue.Ai')
+    expect(html).toContain('Won internal AI hackathon 2026.')
+    // Duplicate achievement matching a work experience bullet must not render twice.
+    expect(html.match(/Built a corporate chatbot using Generative AI and RAG\./g)?.length).toBe(1)
+    expect(html).toContain('data-testid="profile-score"')
+    expect(html).toContain('Domain Command')
+    expect(html).toContain('58/100')
+    expect(html).toContain('Narrative Poise')
+    expect(html).toContain('31/100')
+    expect(html).toContain('Resume Fit')
+    expect(html).toContain('100%')
+    expect(html).toContain('data-testid="profile-schedule"')
+    expect(html).toContain('12 min')
+    expect(html).toContain('7 asked')
+    expect(html).toContain('Solid RAG workflow familiarity')
+    expect(html).toContain('Tighten narrative clarity')
+    expect(html).not.toContain('aria-label="Interview summary"')
+  })
+
   it('always shows the Contact section: e-mail and phone with copy buttons, never a locked state', () => {
     const open = render('/employer/candidates?applicant=plat', {
       mode: 'candidates',
@@ -357,7 +437,7 @@ describe('Applicant drawer', () => {
     expect(empty).toContain('Not interviewed')
   })
 
-  it('Resume shows only the original file with Download: no Formatted toggle and no extracted text', () => {
+  it('Resume shows original file preview, Download button, and the right search/filter panel', () => {
     const html = render('/employer/candidates?applicant=hid&tab=resume', {
       mode: 'candidates',
       applicants: [
@@ -377,26 +457,25 @@ describe('Applicant drawer', () => {
         }),
       ],
     })
-    expect(html).not.toContain('Formatted')
-    expect(html).not.toContain('>Original<')
-    expect(html).not.toContain('Full resume text')
-    expect(html).not.toContain('data-testid="resume-text"')
     expect(html).not.toContain('data-testid="profile-details"')
     expect(html).toContain('Hidden_Person.pdf')
     expect(html).toContain('Loading the resume')
+    expect(html).toContain('data-testid="resume-filter-panel"')
+    expect(html).toContain('Search &amp; filter resume')
+    expect(html).toContain('Original file')
+    expect(html).toContain('Extracted (OCR)')
     const downloads = (html.match(/<button\b[^>]*>/g) || []).filter((tag) => tag.includes('Download Hidden Person'))
     // The Resume tab's own Download, beside the file name (the header keeps its Download too).
     expect(downloads.filter((tag) => tag.includes('original resume&quot;') || tag.includes('s original resume"')).length).toBe(1)
     expect(downloads.every((tag) => !tag.includes('disabled'))).toBe(true)
   })
 
-  it('Resume without a stored file: a clean empty state pointing to Profile, never the extracted text', () => {
+  it('Resume without a stored file falls back to searchable extracted text when resume text exists', () => {
     const html = render('/employer/candidates?applicant=vik&tab=resume', { mode: 'candidates' })
-    expect(html).toContain('data-testid="resume-empty"')
-    expect(html).toContain('No resume file uploaded')
-    expect(html).toContain('Profile tab')
-    expect(html).toContain('Go to Profile')
-    expect(drawer(html)).not.toContain('FastAPI')
+    expect(html).toContain('data-testid="resume-workspace"')
+    expect(html).toContain('data-testid="resume-extracted-text"')
+    expect(html).toContain('data-testid="resume-filter-panel"')
+    expect(drawer(html)).toContain('FastAPI')
     expect(html).not.toContain('Loading the resume')
 
     // An application: the original file loads (no locked state any more).
